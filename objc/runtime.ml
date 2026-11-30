@@ -56,15 +56,6 @@ let selector =
   let max_entries = 4096 in
   let buckets = Array.init num_buckets (fun _ -> Atomic.make []) in
   let count = Atomic.make 0 in
-  let try_reserve_slot () =
-    let rec loop () =
-      let n = Atomic.get count in
-      if n >= max_entries then false
-      else if Atomic.compare_and_set count n (n + 1) then true
-      else loop ()
-    in
-    loop ()
-  in
   let rec assoc_find name = function
     | [] -> None
     | (k, v) :: rest -> if String.equal k name then Some v else assoc_find name rest
@@ -79,7 +70,7 @@ let selector =
               if reserved then Atomic.decr count;
               existing
           | None ->
-              let reserved = reserved || try_reserve_slot () in
+              let reserved = reserved || Cache_util.try_reserve_slot count ~max_entries in
               if not reserved then sel
               else if Atomic.compare_and_set bucket old ((name, sel) :: old) then sel
               else insert true
@@ -129,8 +120,10 @@ module Objc = struct
          at different ctypes signatures), whereas objc_msgSend's libffi callspec depends only on
          the signature and dispatch variant. Lock-free Atomic buckets avoid a threads dependency
          (for OCaml 4.14 compatibility) and cannot deadlock if a GC finaliser runs mid-update.
-         Only standard built-in Ctypes views are strongly cached so caller-defined views that close
-         over caller-owned resources can still be reclaimed by the GC. *)
+         Only standard built-in Ctypes views and sealed aggregates whose fields are recursively
+         cache-safe (plus the six opaque ObjC runtime structs) are strongly cached, so
+         caller-defined views closing over caller-owned resources—directly or inside aggregate
+         fields—remain reclaimable by the GC. *)
       let std_views =
         let repr_of : type a. a Ctypes_static.typ -> Obj.t option = function
           | Ctypes_static.View v -> Some (Obj.repr v)
@@ -146,24 +139,65 @@ module Objc = struct
             Ctypes_static.BoxedType Ctypes.ptrdiff_t;
           ]
 
-      let rec is_cacheable_typ : type a. a Ctypes_static.typ -> bool =
-       fun t ->
+      let std_opaque_structs =
+        let repr_of : type a. a Ctypes_static.typ -> Obj.t option = function
+          | Ctypes_static.Struct s -> Some (Obj.repr s)
+          | _ -> None
+        in
+        List.filter_map
+          (fun (Ctypes_static.BoxedType t) -> repr_of t)
+          [
+            Ctypes_static.BoxedType objc_class;
+            Ctypes_static.BoxedType objc_object;
+            Ctypes_static.BoxedType objc_method;
+            Ctypes_static.BoxedType objc_selector;
+            Ctypes_static.BoxedType objc_ivar;
+            Ctypes_static.BoxedType objc_protocol;
+          ]
+
+      let rec is_cacheable_typ : type a. Obj.t list -> a Ctypes_static.typ -> bool =
+       fun visited t ->
         (match t with
         | Ctypes_static.Void -> true
         | Ctypes_static.Primitive _ -> true
-        | Ctypes_static.Pointer inner -> is_cacheable_typ inner
-        | Ctypes_static.Funptr f -> is_cacheable_fn f
-        | Ctypes_static.Struct _ | Ctypes_static.Union _ | Ctypes_static.Abstract _ -> true
+        | Ctypes_static.Pointer inner -> is_cacheable_typ visited inner
+        | Ctypes_static.Funptr f -> is_cacheable_fn visited f
+        | Ctypes_static.Struct s -> (
+            let rs = Obj.repr s in
+            if List.memq rs visited || List.memq rs std_opaque_structs then true
+            else
+              match s.Ctypes_static.spec with
+              | Ctypes_static.Incomplete _ -> false
+              | Ctypes_static.Complete _ ->
+                  let visited = rs :: visited in
+                  List.for_all
+                    (fun (Ctypes_static.BoxedField f) ->
+                      is_cacheable_typ visited f.Ctypes_static.ftype)
+                    s.Ctypes_static.fields)
+        | Ctypes_static.Union u -> (
+            let ru = Obj.repr u in
+            if List.memq ru visited then true
+            else
+              match u.Ctypes_static.uspec with
+              | None -> false
+              | Some _ ->
+                  let visited = ru :: visited in
+                  List.for_all
+                    (fun (Ctypes_static.BoxedField f) ->
+                      is_cacheable_typ visited f.Ctypes_static.ftype)
+                    u.Ctypes_static.ufields)
+        | Ctypes_static.Abstract _ -> true
         | Ctypes_static.View v -> List.memq (Obj.repr v) std_views
-        | Ctypes_static.Array (inner, _) -> is_cacheable_typ inner
+        | Ctypes_static.Array (inner, _) -> is_cacheable_typ visited inner
         | Ctypes_static.OCaml _ -> true
         | Ctypes_static.Bigarray _ -> false
         | _ -> false)
           [@warning "-11"]
 
-      and is_cacheable_fn : type a. a Ctypes_static.fn -> bool = function
-        | Ctypes_static.Returns t -> is_cacheable_typ t
-        | Ctypes_static.Function (a, r) -> is_cacheable_typ a && is_cacheable_fn r
+      and is_cacheable_fn : type a. Obj.t list -> a Ctypes_static.fn -> bool =
+       fun visited -> function
+        | Ctypes_static.Returns t -> is_cacheable_typ visited t
+        | Ctypes_static.Function (a, r) -> is_cacheable_typ visited a && is_cacheable_fn visited r
 
       let combine_hash h x = (h * 65599) + x
 
@@ -219,14 +253,6 @@ module Objc = struct
             eq_typ a1 a2 && eq_fn r1 r2
         | _, _ -> false
 
-      let try_reserve_slot count max_entries =
-        let rec loop () =
-          let n = Atomic.get count in
-          if n >= max_entries then false
-          else if Atomic.compare_and_set count n (n + 1) then true
-          else loop ()
-        in
-        loop ()
       type 'recv entry =
         | Entry : {
             hash : int;
@@ -260,7 +286,7 @@ module Objc = struct
 
       let cache_get : type a recv. recv cache -> a Ctypes_static.fn -> recv -> selector_t -> a =
        fun cache typ ->
-        if not (is_cacheable_fn typ) then cache.build typ
+        if not (is_cacheable_fn [] typ) then cache.build typ
         else
           let h = hash_fn typ in
           let bucket = cache.buckets.(h land mask) in
@@ -275,7 +301,9 @@ module Objc = struct
                       if reserved then Atomic.decr cache.count;
                       existing
                   | None ->
-                      let reserved = reserved || try_reserve_slot cache.count max_entries in
+                      let reserved =
+                        reserved || Cache_util.try_reserve_slot cache.count ~max_entries
+                      in
                       if not reserved then fn
                       else if Atomic.compare_and_set bucket old (entry :: old) then fn
                       else insert true

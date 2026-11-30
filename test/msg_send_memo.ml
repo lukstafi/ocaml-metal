@@ -96,6 +96,37 @@ let test_retain_release_alloc () =
     (Printf.sprintf "retain+release allocated %.2f words/pair (baseline %.2f + %.2f)" w w_ref
        max_overhead_words)
 
+(* Verify via an Objective-C subclass overriding -dealloc that gc_autorelease genuinely invokes the
+   native release path when OCaml objects are collected (so removing Gc.finalise release would fail
+   this test loudly rather than passing vacuously). *)
+let test_native_dealloc_finaliser () =
+  let dealloc_count = ref 0 in
+  let sel_dealloc = Runtime.selector "dealloc" in
+  let cls_name = "OcamlMetalTestDeallocCounter" in
+  let _cls =
+    Runtime.Class.define cls_name
+      ~methods:
+        [
+          Runtime.Method.define ~cmd:sel_dealloc ~args:Runtime.Objc_type.noargs
+            ~return:Runtime.Objc_type.void (fun self _cmd ->
+              incr dealloc_count;
+              Runtime.Objc.msg_send_super ~self ~cmd:sel_dealloc ~typ:(returning void));
+        ]
+  in
+  let k = 50 in
+  let live = ref (Array.init k (fun _ -> Runtime.new_object cls_name)) in
+  drain_gc ();
+  let before_count = !dealloc_count in
+  check (before_count = 0)
+    (Printf.sprintf "expected 0 native -dealloc calls while live, got %d" before_count);
+  ignore (Sys.opaque_identity !live);
+  live := [||];
+  drain_gc ();
+  let after_count = !dealloc_count in
+  Printf.eprintf "native -dealloc calls observed: %d / %d\n%!" after_count k;
+  check (after_count = k)
+    (Printf.sprintf "expected %d native -dealloc calls after drop, got %d" k after_count)
+
 let test_finaliser_release_alloc () =
   (* Warm up NSObject alloc/init/release bindings. *)
   ignore (Sys.opaque_identity (Runtime.new_object "NSObject"));
@@ -138,6 +169,10 @@ let test_finaliser_release_alloc () =
   let w = (b1 -. b0) /. bytes_per_word /. float_of_int n in
   Printf.eprintf "gc_autorelease finaliser words/object: %.2f (pre-bound baseline: %.2f)\n%!" w
     w_ref;
+  check (w >= 0.5 *. w_ref)
+    (Printf.sprintf
+       "release finaliser allocated only %.2f words/object (expected >= %.2f; did release run?)"
+       w (0.5 *. w_ref));
   check (w <= w_ref +. max_overhead_words)
     (Printf.sprintf "release finaliser allocated %.2f words/object (baseline %.2f + %.2f)" w w_ref
        max_overhead_words)
@@ -259,6 +294,7 @@ let test_same_selector_different_signatures () =
 let test_distinct_views_and_reclamation () =
   let s = make_owned_nsstring "hello" in
   let len_sel = Runtime.selector "length" in
+  let self_sel = Runtime.selector "self" in
   let plus_100 =
     view
       ~read:(fun u -> Unsigned.ULong.to_int u + 100)
@@ -279,11 +315,11 @@ let test_distinct_views_and_reclamation () =
     check (v1 = 105) (Printf.sprintf "view plus_100 returned %d" v1);
     check (v2 = 205) (Printf.sprintf "view plus_200 returned %d" v2)
   done;
-  (* A caller-defined view closing over a caller resource must not be pinned by the global cache. *)
-  let reclaimed = ref false in
+  (* 1. Direct caller-defined view closing over a caller resource must be reclaimed. *)
+  let reclaimed_direct = ref false in
   let invoke_with_ephemeral_view () =
     let resource = Bytes.make 64 'x' in
-    Gc.finalise (fun _ -> reclaimed := true) resource;
+    Gc.finalise (fun _ -> reclaimed_direct := true) resource;
     let v =
       view
         ~read:(fun u -> Unsigned.ULong.to_int u + Bytes.length resource)
@@ -295,7 +331,87 @@ let test_distinct_views_and_reclamation () =
   in
   invoke_with_ephemeral_view ();
   drain_gc ();
-  check !reclaimed "caller-defined Ctypes.view resource was retained by the global cache";
+  check !reclaimed_direct "caller-defined Ctypes.view resource was retained by the global cache";
+  (* 2. Sealed struct containing a caller-defined view field reached via [ptr st]. *)
+  let reclaimed_sealed_struct = ref false in
+  let invoke_with_sealed_struct_view () =
+    let resource = Bytes.make 64 'y' in
+    Gc.finalise (fun _ -> reclaimed_sealed_struct := true) resource;
+    let v =
+      view
+        ~read:(fun u -> Unsigned.ULong.to_int u + Bytes.length resource)
+        ~write:(fun i -> Unsigned.ULong.of_int (i - Bytes.length resource))
+        ulong
+    in
+    let st : unit structure typ = structure "Ephemeral_sealed_struct" in
+    let _ = field st "v" v in
+    seal st;
+    let p = Runtime.Objc.msg_send ~self:s ~cmd:self_sel ~typ:(returning (ptr st)) in
+    check (not (is_null p)) "sealed struct view ptr returned null"
+  in
+  invoke_with_sealed_struct_view ();
+  drain_gc ();
+  check !reclaimed_sealed_struct
+    "caller-defined Ctypes.view inside sealed struct field was retained by the global cache";
+  (* 3. Unsealed struct (later mutated to hold a view) reached via [ptr st]. *)
+  let reclaimed_unsealed_struct = ref false in
+  let invoke_with_unsealed_struct_view () =
+    let resource = Bytes.make 64 'z' in
+    Gc.finalise (fun _ -> reclaimed_unsealed_struct := true) resource;
+    let st : unit structure typ = structure "Ephemeral_unsealed_struct" in
+    let p = Runtime.Objc.msg_send ~self:s ~cmd:self_sel ~typ:(returning (ptr st)) in
+    check (not (is_null p)) "unsealed struct ptr returned null";
+    let v =
+      view
+        ~read:(fun u -> Unsigned.ULong.to_int u + Bytes.length resource)
+        ~write:(fun i -> Unsigned.ULong.of_int (i - Bytes.length resource))
+        ulong
+    in
+    let _ = field st "v" v in
+    seal st
+  in
+  invoke_with_unsealed_struct_view ();
+  drain_gc ();
+  check !reclaimed_unsealed_struct
+    "unsealed struct descriptor was retained by the global cache and pinned a later view field";
+  (* 4. Sealed union containing a caller-defined view field reached via [ptr u]. *)
+  let reclaimed_union = ref false in
+  let invoke_with_union_view () =
+    let resource = Bytes.make 64 'u' in
+    Gc.finalise (fun _ -> reclaimed_union := true) resource;
+    let v =
+      view
+        ~read:(fun u -> Unsigned.ULong.to_int u + Bytes.length resource)
+        ~write:(fun i -> Unsigned.ULong.of_int (i - Bytes.length resource))
+        ulong
+    in
+    let u : unit union typ = union "Ephemeral_union" in
+    let _ = field u "v" v in
+    seal u;
+    let p = Runtime.Objc.msg_send ~self:s ~cmd:self_sel ~typ:(returning (ptr u)) in
+    check (not (is_null p)) "union view ptr returned null"
+  in
+  invoke_with_union_view ();
+  drain_gc ();
+  check !reclaimed_union
+    "caller-defined Ctypes.view inside union field was retained by the global cache";
+  (* 5. Self-referential sealed struct (cycle detection in field inspection) terminates and caches. *)
+  let cyclic : unit structure typ = structure "Cyclic_cacheable_node" in
+  let _ = field cyclic "next" (ptr cyclic) in
+  let _ = field cyclic "value" ulong in
+  seal cyclic;
+  ignore (Runtime.Objc.msg_send ~self:s ~cmd:self_sel ~typ:(returning (ptr cyclic)));
+  let w_ref =
+    words_per_call ~iters:500 (fun () -> ignore (ref_send_vo s self_sel))
+  in
+  let w_cyclic =
+    words_per_call ~iters:500 (fun () ->
+        let p = Runtime.Objc.msg_send ~self:s ~cmd:self_sel ~typ:(returning (ptr cyclic)) in
+        check (not (is_null p)) "cyclic struct ptr returned null")
+  in
+  check (w_cyclic <= w_ref +. max_overhead_words)
+    (Printf.sprintf "cyclic sealed struct allocated %.2f words/call (baseline %.2f + %.2f)"
+       w_cyclic w_ref max_overhead_words);
   ignore (Sys.opaque_identity s)
 
 let test_concurrent_threads () =
@@ -304,6 +420,9 @@ let test_concurrent_threads () =
   let errors = Atomic.make None in
   let record_err exn = ignore (Atomic.compare_and_set errors None (Some exn)) in
   let tcheck cond msg = if not cond then failwith msg in
+  let cold_st : unit structure typ = structure "Thread_cold_struct" in
+  let _ = field cold_st "x" ulong in
+  seal cold_st;
   let threads =
     Array.init n_threads (fun tid ->
         Thread.create
@@ -315,7 +434,17 @@ let test_concurrent_threads () =
               let expected_len = String.length text in
               let len_sel = Runtime.selector "length" in
               let utf8_sel = Runtime.selector "UTF8String" in
+              let self_sel = Runtime.selector "self" in
+              (* Also exercise cold selector registration from worker threads. *)
+              let cold_sel_name = Printf.sprintf "ocamlMetalColdThreadSel_%d" tid in
+              let cold_sel_1 = Runtime.selector cold_sel_name in
+              let cold_sel_2 = Runtime.selector cold_sel_name in
+              tcheck (cold_sel_1 == cold_sel_2) "cold thread selector not memoized";
               for i = 1 to iters do
+                let p =
+                  Runtime.Objc.msg_send ~self:s ~cmd:self_sel ~typ:(returning (ptr cold_st))
+                in
+                tcheck (not (is_null p)) "concurrent cold struct ptr returned null";
                 let n = Runtime.Objc.msg_send ~self:s ~cmd:len_sel ~typ:(returning ulong) in
                 tcheck (Unsigned.ULong.to_int n = expected_len) "concurrent length mismatch";
                 let n2 =
@@ -344,9 +473,12 @@ let test_bounded_cache_capacity () =
   let s = make_owned_nsstring "hello" in
   let self_sel = Runtime.selector "self" in
   let len_sel = Runtime.selector "length" in
-  (* Saturate the 1024-entry msg_send cache with distinct cacheable pointer-to-struct signatures. *)
+  (* Saturate the 1024-entry msg_send cache with distinct cacheable sealed pointer-to-struct
+     signatures. *)
   let make_distinct_ret i =
     let st : unit structure typ = structure (Printf.sprintf "Memo_cap_%d" i) in
+    let _ = field st "x" ulong in
+    seal st;
     returning (ptr st)
   in
   for i = 1 to 1080 do
@@ -387,6 +519,7 @@ let test_bounded_cache_capacity () =
 let () =
   test_selector_memoization ();
   test_retain_release_alloc ();
+  test_native_dealloc_finaliser ();
   test_finaliser_release_alloc ();
   test_msg_send_alloc ();
   test_msg_send_super_and_stret ();
