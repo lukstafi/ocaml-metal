@@ -412,6 +412,51 @@ let test_distinct_views_and_reclamation () =
   check (w_cyclic <= w_ref +. max_overhead_words)
     (Printf.sprintf "cyclic sealed struct allocated %.2f words/call (baseline %.2f + %.2f)"
        w_cyclic w_ref max_overhead_words);
+  (* 6. Deep shared-child diamond DAG (25 levels, 2^25 paths) must validate in linear time, cache
+     cleanly when leaf is cacheable, and still reject + reclaim when leaf holds a custom view. *)
+  let build_diamond_dag ~prefix ~depth leaf_typ =
+    let rec loop level child =
+      if level = 0 then child
+      else
+        let st : unit structure typ = structure (Printf.sprintf "%s_%d" prefix level) in
+        let _ = field st "left" (ptr child) in
+        let _ = field st "right" (ptr child) in
+        seal st;
+        loop (level - 1) st
+    in
+    let leaf : unit structure typ = structure (prefix ^ "_leaf") in
+    let _ = field leaf "v" leaf_typ in
+    seal leaf;
+    loop depth leaf
+  in
+  let dag_cacheable = build_diamond_dag ~prefix:"Diamond_ok" ~depth:25 ulong in
+  ignore (Runtime.Objc.msg_send ~self:s ~cmd:self_sel ~typ:(returning (ptr dag_cacheable)));
+  let w_dag =
+    words_per_call ~iters:500 (fun () ->
+        let p = Runtime.Objc.msg_send ~self:s ~cmd:self_sel ~typ:(returning (ptr dag_cacheable)) in
+        check (not (is_null p)) "diamond DAG struct ptr returned null")
+  in
+  check (w_dag <= w_ref +. max_overhead_words)
+    (Printf.sprintf "diamond DAG struct allocated %.2f words/call (baseline %.2f + %.2f)" w_dag
+       w_ref max_overhead_words);
+  let reclaimed_dag = ref false in
+  let invoke_with_diamond_view () =
+    let resource = Bytes.make 64 'd' in
+    Gc.finalise (fun _ -> reclaimed_dag := true) resource;
+    let v =
+      view
+        ~read:(fun u -> Unsigned.ULong.to_int u + Bytes.length resource)
+        ~write:(fun i -> Unsigned.ULong.of_int (i - Bytes.length resource))
+        ulong
+    in
+    let dag_view = build_diamond_dag ~prefix:"Diamond_view" ~depth:25 v in
+    let p = Runtime.Objc.msg_send ~self:s ~cmd:self_sel ~typ:(returning (ptr dag_view)) in
+    check (not (is_null p)) "diamond view DAG ptr returned null"
+  in
+  invoke_with_diamond_view ();
+  drain_gc ();
+  check !reclaimed_dag
+    "caller-defined Ctypes.view at leaf of shared-child diamond DAG was retained by the cache";
   ignore (Sys.opaque_identity s)
 
 let test_concurrent_threads () =

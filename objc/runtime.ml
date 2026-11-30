@@ -155,49 +155,54 @@ module Objc = struct
             Ctypes_static.BoxedType objc_protocol;
           ]
 
-      let rec is_cacheable_typ : type a. Obj.t list -> a Ctypes_static.typ -> bool =
-       fun visited t ->
-        (match t with
-        | Ctypes_static.Void -> true
-        | Ctypes_static.Primitive _ -> true
-        | Ctypes_static.Pointer inner -> is_cacheable_typ visited inner
-        | Ctypes_static.Funptr f -> is_cacheable_fn visited f
-        | Ctypes_static.Struct s -> (
-            let rs = Obj.repr s in
-            if List.memq rs visited || List.memq rs std_opaque_structs then true
-            else
-              match s.Ctypes_static.spec with
-              | Ctypes_static.Incomplete _ -> false
-              | Ctypes_static.Complete _ ->
-                  let visited = rs :: visited in
-                  List.for_all
-                    (fun (Ctypes_static.BoxedField f) ->
-                      is_cacheable_typ visited f.Ctypes_static.ftype)
-                    s.Ctypes_static.fields)
-        | Ctypes_static.Union u -> (
-            let ru = Obj.repr u in
-            if List.memq ru visited then true
-            else
-              match u.Ctypes_static.uspec with
-              | None -> false
-              | Some _ ->
-                  let visited = ru :: visited in
-                  List.for_all
-                    (fun (Ctypes_static.BoxedField f) ->
-                      is_cacheable_typ visited f.Ctypes_static.ftype)
-                    u.Ctypes_static.ufields)
-        | Ctypes_static.Abstract _ -> true
-        | Ctypes_static.View v -> List.memq (Obj.repr v) std_views
-        | Ctypes_static.Array (inner, _) -> is_cacheable_typ visited inner
-        | Ctypes_static.OCaml _ -> true
-        | Ctypes_static.Bigarray _ -> false
-        | _ -> false)
-          [@warning "-11"]
-
-      and is_cacheable_fn : type a. Obj.t list -> a Ctypes_static.fn -> bool =
-       fun visited -> function
-        | Ctypes_static.Returns t -> is_cacheable_typ visited t
-        | Ctypes_static.Function (a, r) -> is_cacheable_typ visited a && is_cacheable_fn visited r
+      (* Validate cacheability with a single shared [visited] set across the whole signature so
+         DAGs with shared aggregate pointers are traversed in O(V + E) rather than exponentially.
+         Soundness: validation is a strict conjunction over all reachable descriptors, so a
+         descriptor can only be re-encountered if no earlier node failed, and any in-progress
+         ancestor still validates its remaining fields before the root can return [true]. *)
+      let is_cacheable_fn (type a) (fn : a Ctypes_static.fn) : bool =
+        let visited = ref [] in
+        let rec check_typ : type b. b Ctypes_static.typ -> bool =
+         fun t ->
+          (match t with
+          | Ctypes_static.Void -> true
+          | Ctypes_static.Primitive _ -> true
+          | Ctypes_static.Pointer inner -> check_typ inner
+          | Ctypes_static.Funptr f -> check_fn f
+          | Ctypes_static.Struct s -> (
+              let rs = Obj.repr s in
+              if List.memq rs !visited || List.memq rs std_opaque_structs then true
+              else
+                match s.Ctypes_static.spec with
+                | Ctypes_static.Incomplete _ -> false
+                | Ctypes_static.Complete _ ->
+                    visited := rs :: !visited;
+                    List.for_all
+                      (fun (Ctypes_static.BoxedField f) -> check_typ f.Ctypes_static.ftype)
+                      s.Ctypes_static.fields)
+          | Ctypes_static.Union u -> (
+              let ru = Obj.repr u in
+              if List.memq ru !visited then true
+              else
+                match u.Ctypes_static.uspec with
+                | None -> false
+                | Some _ ->
+                    visited := ru :: !visited;
+                    List.for_all
+                      (fun (Ctypes_static.BoxedField f) -> check_typ f.Ctypes_static.ftype)
+                      u.Ctypes_static.ufields)
+          | Ctypes_static.Abstract _ -> true
+          | Ctypes_static.View v -> List.memq (Obj.repr v) std_views
+          | Ctypes_static.Array (inner, _) -> check_typ inner
+          | Ctypes_static.OCaml _ -> true
+          | Ctypes_static.Bigarray _ -> false
+          | _ -> false)
+            [@warning "-11"]
+        and check_fn : type b. b Ctypes_static.fn -> bool = function
+          | Ctypes_static.Returns t -> check_typ t
+          | Ctypes_static.Function (a, r) -> check_typ a && check_fn r
+        in
+        check_fn fn
 
       let combine_hash h x = (h * 65599) + x
 
@@ -286,13 +291,15 @@ module Objc = struct
 
       let cache_get : type a recv. recv cache -> a Ctypes_static.fn -> recv -> selector_t -> a =
        fun cache typ ->
-        if not (is_cacheable_fn [] typ) then cache.build typ
-        else
-          let h = hash_fn typ in
-          let bucket = cache.buckets.(h land mask) in
-          let rec lookup = function
-            | [] ->
-                let fn = cache.build typ in
+        let h = hash_fn typ in
+        let bucket = cache.buckets.(h land mask) in
+        let rec lookup = function
+          | [] ->
+              let fn = cache.build typ in
+              (* Validate only on cache miss: every entry already in the bucket passed
+                 [is_cacheable_fn] before publication. *)
+              if not (is_cacheable_fn typ) then fn
+              else
                 let entry = Entry { hash = h; typ; fn } in
                 let rec insert reserved =
                   let old = Atomic.get bucket in
@@ -309,12 +316,12 @@ module Objc = struct
                       else insert true
                 in
                 insert false
-            | Entry e :: rest ->
-                if Int.equal e.hash h && eq_fn e.typ typ then
-                  (Obj.magic e.fn : recv -> selector_t -> a)
-                else lookup rest
-          in
-          lookup (Atomic.get bucket)
+          | Entry e :: rest ->
+              if Int.equal e.hash h && eq_fn e.typ typ then
+                (Obj.magic e.fn : recv -> selector_t -> a)
+              else lookup rest
+        in
+        lookup (Atomic.get bucket)
 
       let msg_send_cache : object_t cache =
         {
