@@ -2,6 +2,8 @@
 
 ### Added
 
+- `CommandBuffer.Error` and `CommandBuffer.get_error_info`: expose `NSError`'s `domain`, `code`, and `localizedDescription` on `MTLCommandBuffer.error` alongside `MTLCommandBufferError` code definitions (`CommandBuffer.Error.Code`) and `CommandBuffer.Error.error_domain`, while keeping `CommandBuffer.get_error` backwards-compatible (#12).
+
 - `LogState.add_buffered_log_handler` and `LogState.drain_log_buffer`: a native (C) `MTLLogState` handler that copies shader log messages into a mutex-protected buffer, drained on the host thread. No OCaml code runs on Metal's dispatch threads (ahrefs/ocannl#1594).
 
 ### Changed
