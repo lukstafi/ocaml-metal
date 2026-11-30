@@ -155,11 +155,12 @@ module Objc = struct
             Ctypes_static.BoxedType objc_protocol;
           ]
 
-      (* Validate cacheability with a single shared [visited] set across the whole signature so
-         DAGs with shared aggregate pointers are traversed in O(V + E) rather than exponentially.
-         Soundness: validation is a strict conjunction over all reachable descriptors, so a
-         descriptor can only be re-encountered if no earlier node failed, and any in-progress
-         ancestor still validates its remaining fields before the root can return [true]. *)
+      (* Validate cacheability on cache misses with a single shared [visited] set across the whole
+         signature so each aggregate descriptor's fields are expanded at most once (avoiding
+         exponential re-traversal on shared-child DAGs). Soundness: validation is a strict
+         conjunction over all reachable descriptors, so a descriptor can only be re-encountered if
+         no earlier node failed, and any in-progress ancestor still validates its remaining fields
+         before the root can return [true]. *)
       let is_cacheable_fn (type a) (fn : a Ctypes_static.fn) : bool =
         let visited = ref [] in
         let rec check_typ : type b. b Ctypes_static.typ -> bool =

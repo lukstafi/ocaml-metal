@@ -412,8 +412,9 @@ let test_distinct_views_and_reclamation () =
   check (w_cyclic <= w_ref +. max_overhead_words)
     (Printf.sprintf "cyclic sealed struct allocated %.2f words/call (baseline %.2f + %.2f)"
        w_cyclic w_ref max_overhead_words);
-  (* 6. Deep shared-child diamond DAG (25 levels, 2^25 paths) must validate in linear time, cache
-     cleanly when leaf is cacheable, and still reject + reclaim when leaf holds a custom view. *)
+  (* 6. Deep shared-child diamond DAG (25 levels, 2^25 paths) must expand each descriptor at most
+     once, cache cleanly when leaf is cacheable, and still reject + reclaim when leaf holds a
+     custom view. *)
   let build_diamond_dag ~prefix ~depth leaf_typ =
     let rec loop level child =
       if level = 0 then child
