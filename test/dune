@@ -99,7 +99,17 @@
  (action
   (run %{exe:shared_event_wait.exe})))
 
+(executable
+ (name command_buffer_error)
+ (libraries metal runtime ctypes.foreign))
+
+(rule
+ (alias runtest-command_buffer_error)
+ (action
+  (run %{exe:command_buffer_error.exe})))
+
 (alias
  (name runtest)
  (deps
-  (alias runtest-shared_event_wait)))
+  (alias runtest-shared_event_wait)
+  (alias runtest-command_buffer_error)))

@@ -1569,10 +1569,107 @@ module CommandBuffer = struct
     let status_val = msg_send ~self:self.id ~select:"status" ~typ:(returning ulong) in
     Status.from_ulong status_val
 
+  module Error = struct
+    module Code = struct
+      type t =
+        | NoError
+        | Internal
+        | Timeout
+        | PageFault
+        | AccessRevoked
+        | NotPermitted
+        | OutOfMemory
+        | InvalidResource
+        | Memoryless
+        | DeviceRemoved
+        | StackOverflow
+        | Unknown of int
+
+      let sexp_of_t = function
+        | NoError -> Sexplib0.Sexp.Atom "NoError"
+        | Internal -> Sexplib0.Sexp.Atom "Internal"
+        | Timeout -> Sexplib0.Sexp.Atom "Timeout"
+        | PageFault -> Sexplib0.Sexp.Atom "PageFault"
+        | AccessRevoked -> Sexplib0.Sexp.Atom "AccessRevoked"
+        | NotPermitted -> Sexplib0.Sexp.Atom "NotPermitted"
+        | OutOfMemory -> Sexplib0.Sexp.Atom "OutOfMemory"
+        | InvalidResource -> Sexplib0.Sexp.Atom "InvalidResource"
+        | Memoryless -> Sexplib0.Sexp.Atom "Memoryless"
+        | DeviceRemoved -> Sexplib0.Sexp.Atom "DeviceRemoved"
+        | StackOverflow -> Sexplib0.Sexp.Atom "StackOverflow"
+        | Unknown n -> Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "Unknown"; sexp_of_int n ]
+
+      let from_int = function
+        | 0 -> NoError
+        | 1 -> Internal
+        | 2 -> Timeout
+        | 3 -> PageFault
+        | 4 -> AccessRevoked
+        | 7 -> NotPermitted
+        | 8 -> OutOfMemory
+        | 9 -> InvalidResource
+        | 10 -> Memoryless
+        | 11 -> DeviceRemoved
+        | 12 -> StackOverflow
+        | n -> Unknown n
+
+      let to_int = function
+        | NoError -> 0
+        | Internal -> 1
+        | Timeout -> 2
+        | PageFault -> 3
+        | AccessRevoked -> 4
+        | NotPermitted -> 7
+        | OutOfMemory -> 8
+        | InvalidResource -> 9
+        | Memoryless -> 10
+        | DeviceRemoved -> 11
+        | StackOverflow -> 12
+        | Unknown n -> n
+    end
+
+    type t = { domain : string; code : int; localized_description : string }
+
+    let sexp_of_t { domain; code; localized_description } =
+      let open Sexplib0.Sexp in
+      List
+        [
+          List [ Atom "domain"; sexp_of_string domain ];
+          List [ Atom "code"; sexp_of_int code ];
+          List [ Atom "localized_description"; sexp_of_string localized_description ];
+        ]
+
+    let error_domain = "MTLCommandBufferErrorDomain"
+
+    let from_objc nserror =
+      if Runtime.is_nil nserror then None
+      else
+        let domain_ns = msg_send ~self:nserror ~select:"domain" ~typ:(returning id) in
+        let domain = ocaml_string_from_nsstring domain_ns in
+        let code =
+          msg_send ~self:nserror ~select:"code" ~typ:(returning long) |> Signed.Long.to_int
+        in
+        let localized_description = get_error_description nserror in
+        (* Keep [nserror] reachable across all three property reads in case it has a release
+           finalizer and string allocation triggers GC. *)
+        ignore (Sys.opaque_identity nserror);
+        Some { domain; code; localized_description }
+  end
+
   let get_error (self : t) : string option =
     (* NSError *)
     let err = msg_send ~self:self.id ~select:"error" ~typ:(returning id) in
-    if Runtime.is_nil err then None else Some (get_error_description err)
+    let desc = if Runtime.is_nil err then None else Some (get_error_description err) in
+    (* Keep [self] reachable until [err] (owned by [self.id]) has been read. *)
+    ignore (Sys.opaque_identity self);
+    desc
+
+  let get_error_info (self : t) : Error.t option =
+    let err = msg_send ~self:self.id ~select:"error" ~typ:(returning id) in
+    let info = Error.from_objc err in
+    (* Keep [self] reachable until [err] (owned by [self.id]) has been read. *)
+    ignore (Sys.opaque_identity self);
+    info
 
   let get_gpu_start_time (self : t) : float =
     msg_send ~self:self.id ~select:"GPUStartTime" ~typ:(returning double)
@@ -1584,7 +1681,7 @@ module CommandBuffer = struct
     let label = get_label t in
     let device = get_device t in
     let status = get_status t in
-    let error = get_error t in
+    let error = get_error_info t in
     let gpu_start_time = get_gpu_start_time t in
     let gpu_end_time = get_gpu_end_time t in
     Sexplib0.Sexp.message "<CommandBuffer>"
@@ -1592,7 +1689,7 @@ module CommandBuffer = struct
         ("label", Atom label);
         ("device", Device.sexp_of_t device);
         ("status", Status.sexp_of_t status);
-        ("error", Sexplib0.Sexp_conv.sexp_of_option sexp_of_string error);
+        ("error", Sexplib0.Sexp_conv.sexp_of_option Error.sexp_of_t error);
         ("gpu_start_time", sexp_of_float gpu_start_time);
         ("gpu_end_time", sexp_of_float gpu_end_time);
       ]
