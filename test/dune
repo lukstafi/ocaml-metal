@@ -108,8 +108,38 @@
  (action
   (run %{exe:command_buffer_error.exe})))
 
+(executable
+ (name msg_send_memo)
+ (libraries metal runtime ctypes ctypes.foreign threads))
+
+(rule
+ (alias runtest-msg_send_memo)
+ (action
+  (run %{exe:msg_send_memo.exe})))
+
+(executable
+ (name msg_send_memo_domains)
+ (enabled_if
+  (>= %{ocaml_version} 5.0))
+ (libraries metal runtime ctypes ctypes.foreign))
+
+(rule
+ (alias runtest-msg_send_memo_domains)
+ (enabled_if
+  (>= %{ocaml_version} 5.0))
+ (action
+  (run %{exe:msg_send_memo_domains.exe})))
+
 (alias
  (name runtest)
  (deps
   (alias runtest-shared_event_wait)
-  (alias runtest-command_buffer_error)))
+  (alias runtest-command_buffer_error)
+  (alias runtest-msg_send_memo)))
+
+(alias
+ (name runtest)
+ (enabled_if
+  (>= %{ocaml_version} 5.0))
+ (deps
+  (alias runtest-msg_send_memo_domains)))

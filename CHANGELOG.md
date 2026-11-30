@@ -12,6 +12,8 @@
 
 ### Fixed
 
+- `Runtime.release`, `Runtime.selector`, and `Runtime.Objc.msg_send` (along with `msg_send_suspended`, `msg_send_super`, `msg_send_stret`, and the core `Runtime` lifecycle helpers) no longer rebuild ctypes `Foreign.foreign` bindings or re-register selectors on every call: `Runtime.selector` is memoized per selector name and `msg_send*` bindings are memoized per `Ctypes.fn` signature using lock-free bounded `Atomic` hash tables, while `release` / `autorelease` / `alloc` / `retain` / `init` / `new_string` are pre-bound at module initialisation (#5).
+
 - `SharedEvent.wait_until_signaled_value` releases the OCaml runtime lock while waiting, allowing other OCaml threads and stop-the-world GC sections to proceed (ahrefs/ocannl#2090).
 
 - `LogState.add_log_handler` kept only its OCaml closure alive, not the ctypes block literal Metal holds a pointer to (Metal's `Block_copy` of a global-flagged block keeps the original pointer). Once the GC reclaimed the struct, the next log message crashed the process (SEGV or bus error, 6 of 6 runs under GC churn). The block is now kept in the log state's lifetime.
