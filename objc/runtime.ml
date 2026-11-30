@@ -712,15 +712,47 @@ module Block = struct
   let block_is_global = Int.(shift_left one 28)
   let self = Objc.get_class "__NSStackBlock__"
 
-  let make' f ~typ =
-    let b = make t in
-    setf b isa self;
-    setf b descriptor desc_ptr;
-    setf b invoke (coerce (funptr ~runtime_lock:true ~thread_registration:true typ) (ptr void) f);
-    setf b flags block_is_global;
-    allocate t b |> coerce (ptr t) (ptr void)
+  include (
+    struct
+      (* Because [flags] carries [BLOCK_IS_GLOBAL], Objective-C's [Block_copy] returns the pointer
+         unchanged instead of copying the literal to the ObjC heap. Tie the ctypes-managed struct's
+         lifetime to [f] (mirroring ctypes's own [keep_alive] for the underlying libffi closure):
+         heap-allocated closures hold the struct via [Gc.finalise]; statically allocated top-level
+         functions cannot take a finaliser and live for the process, so their blocks are rooted in
+         a lock-free [Atomic] list (domain-safe and without a [threads] dependency for OCaml 4.14).
+      *)
+      let static_blocks : Obj.t list Atomic.t = Atomic.make []
 
-  (** Create a global block which encapsulates the code for execution at a later time. *)
+      let rec push_static_block blk =
+        let old = Atomic.get static_blocks in
+        if not (Atomic.compare_and_set static_blocks old (blk :: old)) then push_static_block blk
+
+      let keep_alive_with ~owner block_ptr =
+        try Gc.finalise (fun _ -> ignore (Sys.opaque_identity block_ptr)) owner
+        with Invalid_argument _ -> push_static_block (Obj.repr block_ptr)
+
+      let make' f ~typ =
+        let b = make t in
+        setf b isa self;
+        setf b descriptor desc_ptr;
+        setf b invoke (coerce (funptr ~runtime_lock:true ~thread_registration:true typ) (ptr void) f);
+        setf b flags block_is_global;
+        let block_ptr = addr b |> coerce (ptr t) (ptr void) in
+        keep_alive_with ~owner:f block_ptr;
+        block_ptr
+    end :
+      sig
+        (** Create a global block from [f] using an explicit ctypes function signature [typ] (whose
+            first argument is the implicit block [id]). Keeps the block literal struct alive for as
+            long as [f] remains live (or for the process lifetime if [f] is a statically allocated
+            function); callers must keep [f] alive while Objective-C may invoke the block. *)
+        val make' : ('a -> 'b) -> typ:('a -> 'b) fn -> unit ptr
+      end)
+
+  (** Create a global block which encapsulates the code for execution at a later time. Keeps the
+      block literal struct alive for as long as [f] remains live (or for the process lifetime if [f]
+      is a statically allocated function); callers must keep [f] alive while Objective-C may invoke
+      the block. *)
   let make f ~args ~return =
     let typ = Objc_type.method_typ ~args:(Objc_type.id :: args) return in
     make' f ~typ

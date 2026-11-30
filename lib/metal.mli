@@ -432,7 +432,11 @@ module Buffer : sig
     ?deallocator:(unit -> unit) ->
     ResourceOptions.t ->
     t
-  (** Creates a buffer that wraps existing memory without copying. *)
+  (** Creates a buffer that wraps existing memory without copying.
+
+      If [deallocator] is provided, Metal invokes it when the underlying [MTLBuffer] is deallocated,
+      which may occur on a thread Metal owns (entering the OCaml runtime from there, so it can stall
+      behind or deadlock with a host thread blocked in a Metal call that holds the runtime lock). *)
 
   val length : t -> int
   (** Gets the length of the buffer in bytes. *)
@@ -770,10 +774,18 @@ module CommandBuffer : sig
   (** Commits the command buffer for execution as soon as possible. *)
 
   val add_scheduled_handler : t -> (t -> unit) -> unit
-  (** Registers a block to be called when the buffer is scheduled. *)
+  (** Registers a block to be called when the buffer is scheduled.
+
+      The OCaml handler runs on a thread Metal owns, entering the OCaml runtime from there, so it
+      can stall behind (or deadlock with) a host thread blocked in a Metal call that holds the
+      runtime lock. Keep the command buffer value reachable until the handler has run. *)
 
   val add_completed_handler : t -> (t -> unit) -> unit
-  (** Registers a block to be called when the buffer finishes execution. *)
+  (** Registers a block to be called when the buffer finishes execution.
+
+      The OCaml handler runs on a thread Metal owns, entering the OCaml runtime from there, so it
+      can stall behind (or deadlock with) a host thread blocked in a Metal call that holds the
+      runtime lock. Keep the command buffer value reachable until the handler has run. *)
 
   val wait_until_scheduled : t -> unit
   (** Blocks the calling thread until the buffer is scheduled. *)
@@ -1132,7 +1144,12 @@ module SharedEvent : sig
   (** Schedules a notification handler block to be called when the event's signaled value reaches or
       exceeds the specified value. See
       {{:https://developer.apple.com/documentation/metal/mtlsharedevent/notify(_:atvalue:block:)?language=objc}
-       notifyListener:atValue:block:}. *)
+       notifyListener:atValue:block:}.
+
+      The OCaml handler runs on the listener's dispatch queue thread, entering the OCaml runtime
+      from there, so it can stall behind (or deadlock with) a host thread blocked in a Metal call
+      that holds the runtime lock. Keep the shared event value reachable until the handler has run.
+  *)
 
   val new_shared_event_handle : t -> SharedEventHandle.t
   (** Creates a serializable handle for this shared event. See

@@ -130,12 +130,22 @@
  (action
   (run %{exe:msg_send_memo_domains.exe})))
 
+(executable
+ (name block_lifetime)
+ (libraries metal runtime ctypes ctypes.foreign threads unix))
+
+(rule
+ (alias runtest-block_lifetime)
+ (action
+  (run %{exe:block_lifetime.exe})))
+
 (alias
  (name runtest)
  (deps
   (alias runtest-shared_event_wait)
   (alias runtest-command_buffer_error)
-  (alias runtest-msg_send_memo)))
+  (alias runtest-msg_send_memo)
+  (alias runtest-block_lifetime)))
 
 (alias
  (name runtest)

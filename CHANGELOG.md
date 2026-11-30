@@ -12,6 +12,8 @@
 
 ### Fixed
 
+- `Runtime.Block.make'` now keeps the ctypes-managed `Block_literal_1` struct alive for the lifetime of its OCaml closure (via `Gc.finalise`, with a lock-free `Atomic` root list fallback for statically allocated top-level functions), closing the dangling-block hazard across `CommandBuffer.add_scheduled_handler`, `CommandBuffer.add_completed_handler`, `SharedEvent.notify_listener`, and `Buffer.on_device_with_bytes_no_copy`. Audited all remaining `Runtime.Block` users: fixed `Buffer.on_device_with_bytes_no_copy`'s deallocator block ABI (`(void *, NSUInteger)`), rooted its callback until Metal invokes the deallocator, released its underlying `MTLBuffer` with the runtime lock dropped so synchronous deallocation does not deadlock, kept `self` reachable across `wait_until_scheduled` / `wait_until_completed` / `wait_until_signaled_value`, and documented the foreign-thread caveat on each callback API (#9).
+
 - `Runtime.release`, `Runtime.selector`, and `Runtime.Objc.msg_send` (along with `msg_send_suspended`, `msg_send_super`, `msg_send_stret`, and the core `Runtime` lifecycle helpers) no longer rebuild ctypes `Foreign.foreign` bindings or re-register selectors on every call: `Runtime.selector` is memoized per selector name and `msg_send*` bindings are memoized per `Ctypes.fn` signature using lock-free bounded `Atomic` hash tables, while `release` / `autorelease` / `alloc` / `retain` / `init` / `new_string` are pre-bound at module initialisation (#5).
 
 - `SharedEvent.wait_until_signaled_value` releases the OCaml runtime lock while waiting, allowing other OCaml threads and stop-the-world GC sections to proceed (ahrefs/ocannl#2090).

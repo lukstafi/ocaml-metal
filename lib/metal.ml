@@ -273,6 +273,17 @@ let gc ~select obj =
   if Runtime.is_nil obj then failwith @@ "Failed to create object via " ^ select;
   obj |> Runtime.gc_autorelease
 
+(* Pre-bound release that drops the OCaml runtime lock: used as the GC finaliser for no-copy
+   buffers with an OCaml deallocator, because -[MTLBuffer release] may synchronously invoke the
+   deallocator block (whose [Runtime.Block.make'] trampoline acquires the runtime lock). *)
+let release_suspended =
+  let send =
+    Foreign.foreign ~release_runtime_lock:true "objc_msgSend"
+      (Runtime.Objc.id @-> Runtime.Objc._SEL @-> returning void)
+  in
+  let sel_release = Runtime.selector "release" in
+  fun self -> send self sel_release
+
 (* Same as Runtime.new_object, but with nil check and autoreleases the object *)
 let new_gc ~class_name =
   let obj = Runtime.alloc_object class_name in
@@ -972,20 +983,42 @@ module Buffer = struct
     { id = gc ~select id; lifetime = Lifetime () }
 
   let on_device_with_bytes_no_copy (device : Device.t) ~bytes ~length ?deallocator options : t =
-    let dealloc_block, callback =
-      match deallocator with
-      | None -> (null, None)
-      | Some d ->
-          let callback _block = d () in
-          (Runtime.Block.make ~args:[] ~return:Runtime.Objc_type.void callback, Some callback)
-    in
     let select = "newBufferWithBytesNoCopy:length:options:deallocator:" in
-    let id =
-      msg_send ~self:device ~select
-        ~typ:(ptr void @-> ulong @-> ulong @-> ptr void @-> returning id)
-        bytes (Unsigned.ULong.of_int length) options dealloc_block
-    in
-    { id = gc ~select id; lifetime = Lifetime callback }
+    match deallocator with
+    | None ->
+        let id =
+          msg_send ~self:device ~select
+            ~typ:(ptr void @-> ulong @-> ulong @-> ptr void @-> returning id)
+            bytes (Unsigned.ULong.of_int length) options null
+        in
+        { id = gc ~select id; lifetime = Lifetime () }
+    | Some d ->
+        (* Metal invokes the deallocator block when the MTLBuffer's retain count reaches 0, which
+           may happen synchronously during [release_suspended] or later on a Metal thread if an
+           in-flight command buffer still retains the buffer. Root [callback] until invocation so
+           neither the closure nor its [Runtime.Block] struct is collected before Metal calls it. *)
+        let root = Atomic.make None in
+        let callback _block _pointer _length =
+          let release_root () =
+            match Atomic.exchange root None with None -> () | Some r -> Ctypes.Root.release r
+          in
+          Fun.protect ~finally:release_root d
+        in
+        let dealloc_block =
+          Runtime.Block.make'
+            ~typ:(Runtime.Objc.id @-> ptr void @-> ulong @-> returning void)
+            callback
+        in
+        let id =
+          msg_send ~self:device ~select
+            ~typ:(ptr void @-> ulong @-> ulong @-> ptr void @-> returning id)
+            bytes (Unsigned.ULong.of_int length) options dealloc_block
+        in
+        ignore (Sys.opaque_identity (Obj.repr callback));
+        if Runtime.is_nil id then failwith @@ "Failed to create object via " ^ select;
+        Atomic.set root (Some (Ctypes.Root.create callback));
+        Gc.finalise release_suspended id;
+        { id; lifetime = Lifetime callback }
 
   let length (self : t) : int =
     let len = msg_send ~self:self.id ~select:"length" ~typ:(returning ulong) in
@@ -1552,10 +1585,14 @@ module CommandBuffer = struct
       block_ptr
 
   let wait_until_scheduled (self : t) =
-    msg_send_suspended ~self:self.id ~select:"waitUntilScheduled" ~typ:(returning void)
+    msg_send_suspended ~self:self.id ~select:"waitUntilScheduled" ~typ:(returning void);
+    (* Keep [self] (and handlers stored in [self.lifetime]) live while suspended. *)
+    ignore (Sys.opaque_identity self)
 
   let wait_until_completed (self : t) =
-    msg_send_suspended ~self:self.id ~select:"waitUntilCompleted" ~typ:(returning void)
+    msg_send_suspended ~self:self.id ~select:"waitUntilCompleted" ~typ:(returning void);
+    (* Keep [self] (and handlers stored in [self.lifetime]) live while suspended. *)
+    ignore (Sys.opaque_identity self)
 
   module Status = struct
     type t = NotEnqueued | Enqueued | Committed | Scheduled | Completed | Error
@@ -2005,9 +2042,14 @@ module SharedEvent = struct
     gc ~select handle
 
   let wait_until_signaled_value (self : t) ~value ~timeout_ms : bool =
-    msg_send_suspended ~self:self.id ~select:"waitUntilSignaledValue:timeoutMS:"
-      ~typ:(ullong @-> ullong @-> returning bool)
-      value timeout_ms
+    let signaled =
+      msg_send_suspended ~self:self.id ~select:"waitUntilSignaledValue:timeoutMS:"
+        ~typ:(ullong @-> ullong @-> returning bool)
+        value timeout_ms
+    in
+    (* Keep [self] (and listeners stored in [self.lifetime]) live while suspended. *)
+    ignore (Sys.opaque_identity self);
+    signaled
 
   let sexp_of_t t =
     Sexplib0.Sexp.message "<MTLSharedEvent>"
