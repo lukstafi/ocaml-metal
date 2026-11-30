@@ -4,7 +4,7 @@
  (modules metal)
  (foreign_stubs
   (language c)
-  (names metal_log_buffer)
+  (names metal_log_buffer metal_no_copy_buffer)
   (flags :standard -fblocks))
  (c_library_flags -lobjc)
  (libraries sexplib0 runtime))

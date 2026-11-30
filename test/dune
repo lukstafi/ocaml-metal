@@ -130,12 +130,33 @@
  (action
   (run %{exe:msg_send_memo_domains.exe})))
 
+(executable
+ (name block_lifetime)
+ (modes byte_complete exe)
+ (libraries metal runtime ctypes ctypes.foreign threads unix))
+
+(rule
+ (alias runtest-block_lifetime)
+ (action
+  (progn
+   (run
+    perl
+    -e
+    "$pid = fork(); die $! unless defined $pid; if (!$pid) { exec @ARGV; die $! } $SIG{ALRM} = sub { kill 9, $pid; exit 124 }; alarm 60; waitpid($pid, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)"
+    ./%{exe:block_lifetime.exe})
+   (run
+    perl
+    -e
+    "$pid = fork(); die $! unless defined $pid; if (!$pid) { exec @ARGV; die $! } $SIG{ALRM} = sub { kill 9, $pid; exit 124 }; alarm 60; waitpid($pid, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)"
+    ./%{exe:block_lifetime.bc.exe}))))
+
 (alias
  (name runtest)
  (deps
   (alias runtest-shared_event_wait)
   (alias runtest-command_buffer_error)
-  (alias runtest-msg_send_memo)))
+  (alias runtest-msg_send_memo)
+  (alias runtest-block_lifetime)))
 
 (alias
  (name runtest)
