@@ -108,8 +108,18 @@
  (action
   (run %{exe:command_buffer_error.exe})))
 
+(executable
+ (name msg_send_memo)
+ (libraries metal runtime ctypes ctypes.foreign threads))
+
+(rule
+ (alias runtest-msg_send_memo)
+ (action
+  (run %{exe:msg_send_memo.exe})))
+
 (alias
  (name runtest)
  (deps
   (alias runtest-shared_event_wait)
-  (alias runtest-command_buffer_error)))
+  (alias runtest-command_buffer_error)
+  (alias runtest-msg_send_memo)))

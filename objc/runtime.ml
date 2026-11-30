@@ -50,7 +50,38 @@ end
 (** Registers a method with the Objective-C runtime system, maps the method name to a selector, and
     returns the selector value. If the method name has already been registered, this function simply
     returns the selector. *)
-let selector = Sel.register_name
+let selector =
+  let num_buckets = 256 in
+  let mask = num_buckets - 1 in
+  let max_entries = 4096 in
+  let buckets = Array.init num_buckets (fun _ -> Atomic.make []) in
+  let count = Atomic.make 0 in
+  let rec assoc_find name = function
+    | [] -> None
+    | (k, v) :: rest -> if String.equal k name then Some v else assoc_find name rest
+  in
+  let rec lookup name bucket = function
+    | [] ->
+        let sel = Sel.register_name name in
+        if Atomic.get count >= max_entries then sel
+        else
+          let rec insert () =
+            let old = Atomic.get bucket in
+            match assoc_find name old with
+            | Some existing -> existing
+            | None ->
+                if Atomic.get count >= max_entries then sel
+                else if Atomic.compare_and_set bucket old ((name, sel) :: old) then (
+                  Atomic.incr count;
+                  sel)
+                else insert ()
+          in
+          insert ()
+    | (k, v) :: rest -> if String.equal k name then v else lookup name bucket rest
+  in
+  fun name ->
+    let bucket = buckets.(Hashtbl.hash name land mask) in
+    lookup name bucket (Atomic.get bucket)
 
 (** Returns the selector name as string. *)
 let string_of_selector = Sel.get_name
@@ -83,33 +114,204 @@ module Objc = struct
       allocate t d
   end
 
-  (** Sends a message with a simple return value to an instance of a class. *)
-  let msg_send ~self ~cmd ~typ = foreign "objc_msgSend" (id @-> _SEL @-> typ) self cmd
+  include (
+    struct
+      (* Memoize Foreign.foreign bindings by Ctypes.fn signature rather than by selector alone:
+         Objective-C selectors are untyped across classes (and callers may view the same selector
+         at different ctypes signatures), whereas objc_msgSend's libffi callspec depends only on
+         the signature and dispatch variant. Lock-free Atomic buckets avoid a threads dependency
+         (for OCaml 4.14 compatibility) and cannot deadlock if a GC finaliser runs mid-update. *)
+      let combine_hash h x = (h * 65599) + x
 
-  (** Sends a message with a simple return value to an instance of a class, releasing the runtime
-      lock to avoid blocking other threads. *)
-  let msg_send_suspended ~self ~cmd ~typ =
-    foreign ~release_runtime_lock:true "objc_msgSend" (id @-> _SEL @-> typ) self cmd
+      let rec hash_typ : type a. a Ctypes_static.typ -> int = function
+        | Ctypes_static.Void -> 1
+        | Ctypes_static.Primitive p -> combine_hash 2 (Hashtbl.hash p)
+        | Ctypes_static.Pointer t -> combine_hash 3 (hash_typ t)
+        | Ctypes_static.Funptr f -> combine_hash 4 (hash_fn f)
+        | Ctypes_static.Struct s -> combine_hash 5 (Hashtbl.hash s.Ctypes_static.tag)
+        | Ctypes_static.Union u -> combine_hash 6 (Hashtbl.hash u.Ctypes_static.utag)
+        | Ctypes_static.Abstract a -> combine_hash 7 (Hashtbl.hash a.Ctypes_static.aname)
+        | Ctypes_static.View v -> combine_hash 8 (hash_typ v.Ctypes_static.ty)
+        | Ctypes_static.Qualified (Ctypes_static.Const, t) -> combine_hash 9 (hash_typ t)
+        | Ctypes_static.Qualified (Ctypes_static.Volatile, t) -> combine_hash 10 (hash_typ t)
+        | Ctypes_static.Array (t, n) -> combine_hash (combine_hash 11 n) (hash_typ t)
+        | Ctypes_static.OCaml Ctypes_static.String -> 12
+        | Ctypes_static.OCaml Ctypes_static.Bytes -> 13
+        | Ctypes_static.OCaml Ctypes_static.FloatArray -> 14
+        | Ctypes_static.Bigarray _ -> 15
 
-  (** Sends a message with a simple return value to the superclass of an instance of a class. *)
-  let msg_send_super ~self ~cmd ~typ =
-    let objc_super = Objc_super.make self in
-    foreign "objc_msgSendSuper" (ptr Objc_super.t @-> _SEL @-> typ) objc_super cmd
+      and hash_fn : type a. a Ctypes_static.fn -> int = function
+        | Ctypes_static.Returns t -> combine_hash 17 (hash_typ t)
+        | Ctypes_static.Function (a, r) -> combine_hash (combine_hash 19 (hash_typ a)) (hash_fn r)
 
-  (** Shortcut for type [void @-> id] *)
-  let msg_send_vo = msg_send ~typ:(returning id)
+      let rec eq_typ : type a b. a Ctypes_static.typ -> b Ctypes_static.typ -> bool =
+       fun t1 t2 ->
+        match (t1, t2) with
+        | Ctypes_static.Void, Ctypes_static.Void -> true
+        | Ctypes_static.Primitive p1, Ctypes_static.Primitive p2 -> Obj.repr p1 == Obj.repr p2
+        | Ctypes_static.Pointer p1, Ctypes_static.Pointer p2 -> eq_typ p1 p2
+        | Ctypes_static.Funptr f1, Ctypes_static.Funptr f2 -> eq_fn f1 f2
+        | Ctypes_static.Struct s1, Ctypes_static.Struct s2 -> Obj.repr s1 == Obj.repr s2
+        | Ctypes_static.Union u1, Ctypes_static.Union u2 -> Obj.repr u1 == Obj.repr u2
+        | Ctypes_static.Abstract a1, Ctypes_static.Abstract a2 -> Obj.repr a1 == Obj.repr a2
+        | Ctypes_static.View v1, Ctypes_static.View v2 -> Obj.repr v1 == Obj.repr v2
+        | ( Ctypes_static.Qualified (Ctypes_static.Const, t1),
+            Ctypes_static.Qualified (Ctypes_static.Const, t2) )
+        | ( Ctypes_static.Qualified (Ctypes_static.Volatile, t1),
+            Ctypes_static.Qualified (Ctypes_static.Volatile, t2) ) ->
+            eq_typ t1 t2
+        | Ctypes_static.Array (t1, n1), Ctypes_static.Array (t2, n2) ->
+            Int.equal n1 n2 && eq_typ t1 t2
+        | Ctypes_static.OCaml Ctypes_static.String, Ctypes_static.OCaml Ctypes_static.String
+        | Ctypes_static.OCaml Ctypes_static.Bytes, Ctypes_static.OCaml Ctypes_static.Bytes
+        | ( Ctypes_static.OCaml Ctypes_static.FloatArray,
+            Ctypes_static.OCaml Ctypes_static.FloatArray ) ->
+            true
+        | Ctypes_static.Bigarray _, Ctypes_static.Bigarray _ -> false
+        | _, _ -> false
 
-  (** Shortcut for type [id @-> void] *)
-  let msg_send_ov = msg_send ~typ:(id @-> returning void)
+      and eq_fn : type a b. a Ctypes_static.fn -> b Ctypes_static.fn -> bool =
+       fun f1 f2 ->
+        match (f1, f2) with
+        | Ctypes_static.Returns t1, Ctypes_static.Returns t2 -> eq_typ t1 t2
+        | Ctypes_static.Function (a1, r1), Ctypes_static.Function (a2, r2) ->
+            eq_typ a1 a2 && eq_fn r1 r2
+        | _, _ -> false
 
-  (** Sends a message with a data-structure return value to an instance of a class. *)
-  let msg_send_stret ~self ~cmd ~typ ~return_type =
-    match Arch.current with
-    | Amd64 -> (
-        match sizeof return_type with
-        | 2 | 4 | 8 | 16 -> msg_send ~self ~cmd ~typ
-        | _ -> foreign "objc_msgSend_stret" (id @-> _SEL @-> typ) self cmd)
-    | Arm64 -> msg_send ~self ~cmd ~typ
+      type 'recv entry =
+        | Entry : {
+            hash : int;
+            typ : 'a Ctypes_static.fn;
+            fn : 'recv -> selector_t -> 'a;
+          }
+            -> 'recv entry
+
+      type 'recv cache = {
+        buckets : 'recv entry list Atomic.t array;
+        count : int Atomic.t;
+        build : 'a. 'a Ctypes_static.fn -> 'recv -> selector_t -> 'a;
+      }
+
+      let num_buckets = 128
+      let mask = num_buckets - 1
+      let max_entries = 1024
+      let make_buckets () = Array.init num_buckets (fun _ -> Atomic.make [])
+
+      let rec find_opt :
+          type a recv.
+          int -> a Ctypes_static.fn -> recv entry list -> (recv -> selector_t -> a) option =
+       fun h typ -> function
+        | [] -> None
+        | Entry e :: rest ->
+            if Int.equal e.hash h && eq_fn e.typ typ then
+              (* Sound: [eq_fn e.typ typ] witnesses that [e.typ] and [typ] denote the exact same
+                 [Ctypes.fn] type ['a], including identical views, structs, and primitives. *)
+              Some (Obj.magic e.fn : recv -> selector_t -> a)
+            else find_opt h typ rest
+
+      let cache_get : type a recv. recv cache -> a Ctypes_static.fn -> recv -> selector_t -> a =
+       fun cache typ ->
+        let h = hash_fn typ in
+        let bucket = cache.buckets.(h land mask) in
+        let rec lookup = function
+          | [] ->
+              let fn = cache.build typ in
+              if Atomic.get cache.count >= max_entries then fn
+              else
+                let entry = Entry { hash = h; typ; fn } in
+                let rec insert () =
+                  let old = Atomic.get bucket in
+                  match find_opt h typ old with
+                  | Some existing -> existing
+                  | None ->
+                      if Atomic.get cache.count >= max_entries then fn
+                      else if Atomic.compare_and_set bucket old (entry :: old) then (
+                        Atomic.incr cache.count;
+                        fn)
+                      else insert ()
+                in
+                insert ()
+          | Entry e :: rest ->
+              if Int.equal e.hash h && eq_fn e.typ typ then
+                (Obj.magic e.fn : recv -> selector_t -> a)
+              else lookup rest
+        in
+        lookup (Atomic.get bucket)
+
+      let msg_send_cache : object_t cache =
+        {
+          buckets = make_buckets ();
+          count = Atomic.make 0;
+          build = (fun typ -> foreign "objc_msgSend" (id @-> _SEL @-> typ));
+        }
+
+      let msg_send_suspended_cache : object_t cache =
+        {
+          buckets = make_buckets ();
+          count = Atomic.make 0;
+          build =
+            (fun typ -> foreign ~release_runtime_lock:true "objc_msgSend" (id @-> _SEL @-> typ));
+        }
+
+      let msg_send_super_cache : Objc_super.t structure ptr cache =
+        {
+          buckets = make_buckets ();
+          count = Atomic.make 0;
+          build = (fun typ -> foreign "objc_msgSendSuper" (ptr Objc_super.t @-> _SEL @-> typ));
+        }
+
+      let msg_send_stret_cache : object_t cache =
+        {
+          buckets = make_buckets ();
+          count = Atomic.make 0;
+          build = (fun typ -> foreign "objc_msgSend_stret" (id @-> _SEL @-> typ));
+        }
+
+      let msg_send ~self ~cmd ~typ = cache_get msg_send_cache typ self cmd
+      let msg_send_suspended ~self ~cmd ~typ = cache_get msg_send_suspended_cache typ self cmd
+
+      let msg_send_super ~self ~cmd ~typ =
+        let objc_super = Objc_super.make self in
+        cache_get msg_send_super_cache typ objc_super cmd
+
+      let msg_send_vo =
+        let fn = cache_get msg_send_cache (returning id) in
+        fun ~self ~cmd -> fn self cmd
+
+      let msg_send_ov =
+        let fn = cache_get msg_send_cache (id @-> returning void) in
+        fun ~self ~cmd -> fn self cmd
+
+      let msg_send_stret ~self ~cmd ~typ ~return_type =
+        match Arch.current with
+        | Amd64 -> (
+            match sizeof return_type with
+            | 2 | 4 | 8 | 16 -> msg_send ~self ~cmd ~typ
+            | _ -> cache_get msg_send_stret_cache typ self cmd)
+        | Arm64 -> msg_send ~self ~cmd ~typ
+    end :
+      sig
+        (** Sends a message with a simple return value to an instance of a class. *)
+        val msg_send : self:object_t -> cmd:selector_t -> typ:'a fn -> 'a
+
+        (** Sends a message with a simple return value to an instance of a class, releasing the
+            runtime lock to avoid blocking other threads. *)
+        val msg_send_suspended : self:object_t -> cmd:selector_t -> typ:'a fn -> 'a
+
+        (** Sends a message with a simple return value to the superclass of an instance of a class.
+        *)
+        val msg_send_super : self:object_t -> cmd:selector_t -> typ:'a fn -> 'a
+
+        (** Shortcut for type [void @-> id] *)
+        val msg_send_vo : self:object_t -> cmd:selector_t -> object_t
+
+        (** Shortcut for type [id @-> void] *)
+        val msg_send_ov : self:object_t -> cmd:selector_t -> object_t -> unit
+
+        (** Sends a message with a data-structure return value to an instance of a class. *)
+        val msg_send_stret :
+          self:object_t -> cmd:selector_t -> typ:'a fn -> return_type:'b typ -> 'a
+      end)
 
   (** Returns a pointer to the C value named by [name] or [null] if the symbol cannot be resolved.
   *)
@@ -121,27 +323,50 @@ let nil = coerce (ptr void) Objc.id null
 let is_nil = is_null
 
 (** Returns a new instance of the receiving class. *)
-let alloc self = Objc.msg_send_vo ~self ~cmd:(selector "alloc")
+let alloc =
+  let cmd = selector "alloc" in
+  fun self -> Objc.msg_send_vo ~self ~cmd
 
 (** Allocates a new instance of the receiving class, sends it an init message, and returns the
     initialized object. *)
-let _new_ self = Objc.msg_send_vo ~self ~cmd:(selector "new")
+let _new_ =
+  let cmd = selector "new" in
+  fun self -> Objc.msg_send_vo ~self ~cmd
 
 (** Implemented by subclasses to initialize a new object (the receiver) immediately after memory for
     it has been allocated. *)
-let init self = Objc.msg_send_vo ~self ~cmd:(selector "init")
+let init =
+  let cmd = selector "init" in
+  fun self -> Objc.msg_send_vo ~self ~cmd
 
 (** Returns the object returned by copyWithZone: *)
-let _copy_ self = Objc.msg_send_vo ~self ~cmd:(selector "copy")
+let _copy_ =
+  let cmd = selector "copy" in
+  fun self -> Objc.msg_send_vo ~self ~cmd
 
 (** Increments the receiver’s reference count. *)
-let retain self = Objc.msg_send_vo ~self ~cmd:(selector "retain")
+let retain =
+  let cmd = selector "retain" in
+  fun self -> Objc.msg_send_vo ~self ~cmd
 
-(** Decrements the receiver’s reference count. *)
-let release self = Objc.msg_send ~self ~cmd:(selector "release") ~typ:(returning void)
+include (
+  struct
+    (* Pre-bind once at module initialisation so GC finalisers never touch any cache or allocate
+       ctypes FFI descriptors during collection. *)
+    let send_void = foreign "objc_msgSend" (id @-> _SEL @-> returning void)
+    let sel_release = selector "release"
+    let sel_autorelease = selector "autorelease"
+    let release self = send_void self sel_release
+    let autorelease self = send_void self sel_autorelease
+  end :
+    sig
+      (** Decrements the receiver’s reference count. *)
+      val release : object_t -> unit
 
-(** Decrements the receiver’s retain count at the end of the current autorelease pool block. *)
-let autorelease self = Objc.msg_send ~self ~cmd:(selector "autorelease") ~typ:(returning void)
+      (** Decrements the receiver’s retain count at the end of the current autorelease pool block.
+      *)
+      val autorelease : object_t -> unit
+    end)
 
 (** Release ObjC object when OCaml ptr is garbage collected. *)
 let gc_autorelease self =
@@ -155,12 +380,10 @@ let alloc_object class_name = alloc (Objc.get_class class_name)
 let new_object class_name = alloc_object class_name |> init |> gc_autorelease
 
 (** Creates a new NSString object autoreleased by OCaml's GC. *)
-let new_string str =
-  Objc.msg_send ~self:nsstring_class
-    ~cmd:(selector "stringWithUTF8String:")
-    ~typ:(string @-> returning id)
-    str
-  |> gc_autorelease
+let new_string =
+  let send = foreign "objc_msgSend" (id @-> _SEL @-> string @-> returning id) in
+  let cmd = selector "stringWithUTF8String:" in
+  fun str -> send nsstring_class cmd str |> gc_autorelease
 
 (** Sends a message with a simple return value to an instance of a class. *)
 let msg_send cmd ~self ~args ~return =
