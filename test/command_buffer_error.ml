@@ -5,8 +5,20 @@ let msg_send ~self ~select ~typ = Runtime.Objc.msg_send ~self ~cmd:(Runtime.sele
 
 let nsstring_of_ocaml s =
   let ns = Runtime.alloc_object "NSString" in
-  msg_send ~self:ns ~select:"initWithUTF8String:" ~typ:(string @-> returning Runtime.Objc.id) s
-  |> Runtime.gc_autorelease
+  let len = String.length s in
+  let buf = allocate_n char ~count:(max 1 len) in
+  for i = 0 to len - 1 do
+    buf +@ i <-@ s.[i]
+  done;
+  let ns_utf8_string_encoding = Unsigned.ULong.of_int 4 in
+  let res =
+    msg_send ~self:ns ~select:"initWithBytes:length:encoding:"
+      ~typ:(ptr char @-> ulong @-> ulong @-> returning Runtime.Objc.id)
+      buf (Unsigned.ULong.of_int len) ns_utf8_string_encoding
+    |> Runtime.gc_autorelease
+  in
+  ignore (Sys.opaque_identity buf);
+  res
 
 let ocaml_string_of_nsstring ns =
   if Runtime.is_nil ns then "" else msg_send ~self:ns ~select:"UTF8String" ~typ:(returning string)
@@ -31,7 +43,7 @@ let make_nserror ~domain ~code ?description () =
   let err =
     msg_send ~self:(Runtime.alloc_object "NSError") ~select:"initWithDomain:code:userInfo:"
       ~typ:(Runtime.Objc.id @-> long @-> Runtime.Objc.id @-> returning Runtime.Objc.id)
-      domain_ns (Signed.Long.of_int code) user_info
+      domain_ns (Signed.Long.of_int64 code) user_info
     |> Runtime.gc_autorelease
   in
   ignore (Sys.opaque_identity (domain_ns, user_info));
@@ -77,7 +89,7 @@ let test_nil_nserror () =
 
 let test_foundation_nserror_accessors () =
   let page_fault =
-    make_nserror ~domain:CommandBuffer.Error.error_domain ~code:3
+    make_nserror ~domain:CommandBuffer.Error.error_domain ~code:3L
       ~description:"GPU address fault test" ()
   in
   Gc.full_major ();
@@ -86,11 +98,11 @@ let test_foundation_nserror_accessors () =
   | Some ({ domain; code; localized_description } as err) ->
       if not (String.equal domain CommandBuffer.Error.error_domain) then
         failf "expected domain %S, got %S" CommandBuffer.Error.error_domain domain;
-      if code <> 3 then failf "expected code 3, got %d" code;
+      if not (Int64.equal code 3L) then failf "expected code 3, got %Ld" code;
       if not (String.equal localized_description "GPU address fault test") then
         failf "expected localized_description %S, got %S" "GPU address fault test"
           localized_description;
-      if CommandBuffer.Error.Code.from_int code <> CommandBuffer.Error.Code.PageFault then
+      if CommandBuffer.Error.Code.from_int64 code <> CommandBuffer.Error.Code.PageFault then
         failwith "expected code 3 to map to PageFault";
       let sexp = Sexplib0.Sexp.to_string (CommandBuffer.Error.sexp_of_t err) in
       let expected_sexp =
@@ -100,29 +112,54 @@ let test_foundation_nserror_accessors () =
       if not (String.equal sexp expected_sexp) then
         failf "unexpected Error.sexp_of_t: got %s, expected %s" sexp expected_sexp);
 
-  let timeout = make_nserror ~domain:CommandBuffer.Error.error_domain ~code:2 () in
+  let timeout = make_nserror ~domain:CommandBuffer.Error.error_domain ~code:2L () in
   (match CommandBuffer.Error.from_objc timeout with
   | None -> failwith "expected Some for timeout NSError"
   | Some { domain; code; localized_description } ->
       if not (String.equal domain CommandBuffer.Error.error_domain) then
         failf "expected domain %S, got %S" CommandBuffer.Error.error_domain domain;
-      if code <> 2 then failf "expected code 2, got %d" code;
-      if CommandBuffer.Error.Code.from_int code <> CommandBuffer.Error.Code.Timeout then
+      if not (Int64.equal code 2L) then failf "expected code 2, got %Ld" code;
+      if CommandBuffer.Error.Code.from_int64 code <> CommandBuffer.Error.Code.Timeout then
         failwith "expected code 2 to map to Timeout";
       if String.length localized_description = 0 then
         failwith "expected non-empty default localized_description for timeout NSError");
 
-  let negative = make_nserror ~domain:"com.example.metal-test" ~code:(-42) () in
-  match CommandBuffer.Error.from_objc negative with
+  let negative = make_nserror ~domain:"com.example.metal-test" ~code:(-42L) () in
+  (match CommandBuffer.Error.from_objc negative with
   | None -> failwith "expected Some for negative-code NSError"
   | Some { domain; code; localized_description } ->
       if not (String.equal domain "com.example.metal-test") then
         failf "expected custom domain, got %S" domain;
-      if code <> -42 then failf "expected negative code -42, got %d" code;
-      if CommandBuffer.Error.Code.from_int code <> CommandBuffer.Error.Code.Unknown (-42) then
+      if not (Int64.equal code (-42L)) then failf "expected negative code -42, got %Ld" code;
+      if CommandBuffer.Error.Code.from_int64 code <> CommandBuffer.Error.Code.Unknown (-42L) then
         failwith "expected -42 to map to Unknown (-42)";
       if String.length localized_description = 0 then
-        failwith "expected non-empty default localized_description for custom NSError"
+        failwith "expected non-empty default localized_description for custom NSError");
+
+  (* Full 64-bit NSInteger bounds: NSIntegerMax must not narrow to -1. *)
+  List.iter
+    (fun extreme_code ->
+      let err = make_nserror ~domain:"com.example.extreme" ~code:extreme_code () in
+      match CommandBuffer.Error.from_objc err with
+      | None -> failf "expected Some for extreme code %Ld" extreme_code
+      | Some { code; _ } ->
+          if not (Int64.equal code extreme_code) then
+            failf "expected full 64-bit code %Ld, got %Ld" extreme_code code)
+    [ Int64.max_int; Int64.min_int ];
+
+  (* Embedded NUL bytes in domain and localizedDescription must be preserved. *)
+  let nul_domain = "com.example\000suffix" in
+  let nul_desc = "before\000after" in
+  let with_nul = make_nserror ~domain:nul_domain ~code:7L ~description:nul_desc () in
+  match CommandBuffer.Error.from_objc with_nul with
+  | None -> failwith "expected Some for NUL-containing NSError"
+  | Some { domain; code; localized_description } ->
+      if not (String.equal domain nul_domain) then
+        failf "embedded NUL lost in domain: got %S, expected %S" domain nul_domain;
+      if not (Int64.equal code 7L) then failf "expected code 7, got %Ld" code;
+      if not (String.equal localized_description nul_desc) then
+        failf "embedded NUL lost in localized_description: got %S, expected %S"
+          localized_description nul_desc
 
 let test_real_metal_nserror () =
   let device =
@@ -146,7 +183,8 @@ let test_real_metal_nserror () =
   | Some { domain; code; localized_description } ->
       if not (String.equal domain "MTLLibraryErrorDomain") then
         failf "expected MTLLibraryErrorDomain, got %S" domain;
-      if code <> 3 then failf "expected MTLLibraryErrorCompileFailure (3), got %d" code;
+      if not (Int64.equal code 3L) then
+        failf "expected MTLLibraryErrorCompileFailure (3), got %Ld" code;
       if String.length localized_description = 0 then
         failwith "expected non-empty localized_description from Metal compiler error"
 
@@ -154,34 +192,37 @@ let test_error_code_roundtrip () =
   let open CommandBuffer.Error.Code in
   let cases =
     [
-      (0, NoError, "NoError");
-      (1, Internal, "Internal");
-      (2, Timeout, "Timeout");
-      (3, PageFault, "PageFault");
-      (4, AccessRevoked, "AccessRevoked");
-      (7, NotPermitted, "NotPermitted");
-      (8, OutOfMemory, "OutOfMemory");
-      (9, InvalidResource, "InvalidResource");
-      (10, Memoryless, "Memoryless");
-      (11, DeviceRemoved, "DeviceRemoved");
-      (12, StackOverflow, "StackOverflow");
-      (5, Unknown 5, "(Unknown 5)");
-      (6, Unknown 6, "(Unknown 6)");
-      (13, Unknown 13, "(Unknown 13)");
-      (-1, Unknown (-1), "(Unknown -1)");
+      (0L, NoError, "NoError");
+      (1L, Internal, "Internal");
+      (2L, Timeout, "Timeout");
+      (3L, PageFault, "PageFault");
+      (4L, AccessRevoked, "AccessRevoked");
+      (7L, NotPermitted, "NotPermitted");
+      (8L, OutOfMemory, "OutOfMemory");
+      (9L, InvalidResource, "InvalidResource");
+      (10L, Memoryless, "Memoryless");
+      (11L, DeviceRemoved, "DeviceRemoved");
+      (12L, StackOverflow, "StackOverflow");
+      (5L, Unknown 5L, "(Unknown 5)");
+      (6L, Unknown 6L, "(Unknown 6)");
+      (13L, Unknown 13L, "(Unknown 13)");
+      (-1L, Unknown (-1L), "(Unknown -1)");
+      (Int64.max_int, Unknown Int64.max_int, "(Unknown 9223372036854775807)");
+      (Int64.min_int, Unknown Int64.min_int, "(Unknown -9223372036854775808)");
     ]
   in
   List.iter
     (fun (n, expected, expected_sexp) ->
-      let actual = from_int n in
+      let actual = from_int64 n in
       if actual <> expected then
-        failf "Code.from_int %d mismatch: got %s, expected %s" n
+        failf "Code.from_int64 %Ld mismatch: got %s, expected %s" n
           (Sexplib0.Sexp.to_string (sexp_of_t actual))
           expected_sexp;
-      if to_int actual <> n then failf "Code.to_int roundtrip mismatch for %d" n;
+      if not (Int64.equal (to_int64 actual) n) then
+        failf "Code.to_int64 roundtrip mismatch for %Ld" n;
       let sexp = Sexplib0.Sexp.to_string (sexp_of_t actual) in
       if not (String.equal sexp expected_sexp) then
-        failf "Code.sexp_of_t mismatch for %d: got %s, expected %s" n sexp expected_sexp)
+        failf "Code.sexp_of_t mismatch for %Ld: got %s, expected %s" n sexp expected_sexp)
     cases
 
 let () =

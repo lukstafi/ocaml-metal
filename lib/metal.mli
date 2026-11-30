@@ -815,14 +815,14 @@ module CommandBuffer : sig
         | Memoryless
         | DeviceRemoved
         | StackOverflow
-        | Unknown of int
+        | Unknown of int64
 
       val sexp_of_t : t -> Sexplib0.Sexp.t
-      val from_int : int -> t
-      val to_int : t -> int
+      val from_int64 : int64 -> t
+      val to_int64 : t -> int64
     end
 
-    type t = { domain : string; code : int; localized_description : string }
+    type t = { domain : string; code : int64; localized_description : string }
 
     val sexp_of_t : t -> Sexplib0.Sexp.t
 
@@ -832,7 +832,7 @@ module CommandBuffer : sig
     val from_objc : Runtime.Objc.object_t -> t option
     (** Extracts [domain], [code], and [localizedDescription] from an Objective-C [NSError] object,
         or returns [None] when the pointer is [nil]. The non-nil pointer must be an [NSError]
-        instance. *)
+        instance. Preserves the full 64-bit [NSInteger] code and embedded NUL bytes in strings. *)
   end
 
   val get_error : t -> string option

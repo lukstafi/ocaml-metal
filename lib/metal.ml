@@ -39,6 +39,28 @@ let ocaml_string_from_nsstring nsstring_id =
   if Runtime.is_nil nsstring_id then ""
   else msg_send ~self:nsstring_id ~select:"UTF8String" ~typ:(returning string)
 
+(* Length-aware NSString -> OCaml string conversion that preserves embedded NUL bytes. *)
+let ocaml_string_from_nsstring_exact nsstring_id =
+  if Runtime.is_nil nsstring_id then ""
+  else
+    let ns_utf8_string_encoding = Unsigned.ULong.of_int 4 in
+    let data =
+      msg_send ~self:nsstring_id ~select:"dataUsingEncoding:allowLossyConversion:"
+        ~typ:(ulong @-> bool @-> returning id)
+        ns_utf8_string_encoding true
+    in
+    if Runtime.is_nil data then ocaml_string_from_nsstring nsstring_id
+    else
+      let length =
+        msg_send ~self:data ~select:"length" ~typ:(returning ulong) |> Unsigned.ULong.to_int
+      in
+      if length = 0 then ""
+      else
+        let bytes = msg_send ~self:data ~select:"bytes" ~typ:(returning (ptr char)) in
+        let s = if is_null bytes then "" else string_from_ptr bytes ~length in
+        ignore (Sys.opaque_identity data);
+        s
+
 let from_nsarray nsarray_id =
   if Runtime.is_nil nsarray_id then [||]
   else
@@ -1583,7 +1605,7 @@ module CommandBuffer = struct
         | Memoryless
         | DeviceRemoved
         | StackOverflow
-        | Unknown of int
+        | Unknown of int64
 
       let sexp_of_t = function
         | NoError -> Sexplib0.Sexp.Atom "NoError"
@@ -1597,45 +1619,45 @@ module CommandBuffer = struct
         | Memoryless -> Sexplib0.Sexp.Atom "Memoryless"
         | DeviceRemoved -> Sexplib0.Sexp.Atom "DeviceRemoved"
         | StackOverflow -> Sexplib0.Sexp.Atom "StackOverflow"
-        | Unknown n -> Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "Unknown"; sexp_of_int n ]
+        | Unknown n -> Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "Unknown"; sexp_of_int64 n ]
 
-      let from_int = function
-        | 0 -> NoError
-        | 1 -> Internal
-        | 2 -> Timeout
-        | 3 -> PageFault
-        | 4 -> AccessRevoked
-        | 7 -> NotPermitted
-        | 8 -> OutOfMemory
-        | 9 -> InvalidResource
-        | 10 -> Memoryless
-        | 11 -> DeviceRemoved
-        | 12 -> StackOverflow
+      let from_int64 = function
+        | 0L -> NoError
+        | 1L -> Internal
+        | 2L -> Timeout
+        | 3L -> PageFault
+        | 4L -> AccessRevoked
+        | 7L -> NotPermitted
+        | 8L -> OutOfMemory
+        | 9L -> InvalidResource
+        | 10L -> Memoryless
+        | 11L -> DeviceRemoved
+        | 12L -> StackOverflow
         | n -> Unknown n
 
-      let to_int = function
-        | NoError -> 0
-        | Internal -> 1
-        | Timeout -> 2
-        | PageFault -> 3
-        | AccessRevoked -> 4
-        | NotPermitted -> 7
-        | OutOfMemory -> 8
-        | InvalidResource -> 9
-        | Memoryless -> 10
-        | DeviceRemoved -> 11
-        | StackOverflow -> 12
+      let to_int64 = function
+        | NoError -> 0L
+        | Internal -> 1L
+        | Timeout -> 2L
+        | PageFault -> 3L
+        | AccessRevoked -> 4L
+        | NotPermitted -> 7L
+        | OutOfMemory -> 8L
+        | InvalidResource -> 9L
+        | Memoryless -> 10L
+        | DeviceRemoved -> 11L
+        | StackOverflow -> 12L
         | Unknown n -> n
     end
 
-    type t = { domain : string; code : int; localized_description : string }
+    type t = { domain : string; code : int64; localized_description : string }
 
     let sexp_of_t { domain; code; localized_description } =
       let open Sexplib0.Sexp in
       List
         [
           List [ Atom "domain"; sexp_of_string domain ];
-          List [ Atom "code"; sexp_of_int code ];
+          List [ Atom "code"; sexp_of_int64 code ];
           List [ Atom "localized_description"; sexp_of_string localized_description ];
         ]
 
@@ -1645,11 +1667,17 @@ module CommandBuffer = struct
       if Runtime.is_nil nserror then None
       else
         let domain_ns = msg_send ~self:nserror ~select:"domain" ~typ:(returning id) in
-        let domain = ocaml_string_from_nsstring domain_ns in
+        let domain = ocaml_string_from_nsstring_exact domain_ns in
         let code =
-          msg_send ~self:nserror ~select:"code" ~typ:(returning long) |> Signed.Long.to_int
+          msg_send ~self:nserror ~select:"code" ~typ:(returning long) |> Signed.Long.to_int64
         in
-        let localized_description = get_error_description nserror in
+        let localized_description_ns =
+          msg_send ~self:nserror ~select:"localizedDescription" ~typ:(returning id)
+        in
+        let localized_description =
+          if Runtime.is_nil localized_description_ns then "Unknown error (no description)"
+          else ocaml_string_from_nsstring_exact localized_description_ns
+        in
         (* Keep [nserror] reachable across all three property reads in case it has a release
            finalizer and string allocation triggers GC. *)
         ignore (Sys.opaque_identity nserror);
