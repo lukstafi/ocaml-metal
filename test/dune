@@ -1,5 +1,6 @@
 (executable
  (name basic_tests)
+ (modules basic_tests)
  (libraries metal ctypes.foreign))
 
 (rule
@@ -12,6 +13,7 @@
 
 (executable
  (name error_tests)
+ (modules error_tests)
  (libraries metal ctypes.foreign))
 
 (rule
@@ -24,6 +26,7 @@
 
 (executable
  (name advanced_tests)
+ (modules advanced_tests)
  (libraries metal ctypes.foreign))
 
 (rule
@@ -36,6 +39,7 @@
 
 (executable
  (name coverage_tests)
+ (modules coverage_tests)
  (libraries metal ctypes.foreign))
 
 (rule
@@ -48,6 +52,7 @@
 
 (executable
  (name saxpy)
+ (modules saxpy)
  (libraries metal ctypes.foreign bigarray))
 
 (rule
@@ -62,6 +67,7 @@
 
 (executable
  (name advanced_tests_icb)
+ (modules advanced_tests_icb)
  (libraries metal ctypes.foreign))
 
 (rule
@@ -78,6 +84,7 @@
 
 (executable
  (name logging_tests)
+ (modules logging_tests)
  (libraries metal ctypes.foreign))
 
 (rule
@@ -92,6 +99,7 @@
 
 (executable
  (name shared_event_wait)
+ (modules shared_event_wait)
  (libraries metal threads))
 
 (rule
@@ -101,6 +109,7 @@
 
 (executable
  (name command_buffer_error)
+ (modules command_buffer_error)
  (libraries metal runtime ctypes.foreign))
 
 (rule
@@ -110,6 +119,7 @@
 
 (executable
  (name msg_send_memo)
+ (modules msg_send_memo)
  (libraries metal runtime ctypes ctypes.foreign threads))
 
 (rule
@@ -119,6 +129,7 @@
 
 (executable
  (name msg_send_memo_domains)
+ (modules msg_send_memo_domains)
  (enabled_if
   (>= %{ocaml_version} 5.0))
  (libraries metal runtime ctypes ctypes.foreign))
@@ -132,6 +143,7 @@
 
 (executable
  (name block_lifetime)
+ (modules block_lifetime)
  (modes byte_complete exe)
  (libraries metal runtime ctypes ctypes.foreign threads unix))
 
