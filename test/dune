@@ -143,12 +143,12 @@
     perl
     -e
     "$pid = fork(); die $! unless defined $pid; if (!$pid) { exec @ARGV; die $! } $SIG{ALRM} = sub { kill 9, $pid; exit 124 }; alarm 60; waitpid($pid, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)"
-    %{exe:block_lifetime.exe})
+    ./%{exe:block_lifetime.exe})
    (run
     perl
     -e
     "$pid = fork(); die $! unless defined $pid; if (!$pid) { exec @ARGV; die $! } $SIG{ALRM} = sub { kill 9, $pid; exit 124 }; alarm 60; waitpid($pid, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)"
-    %{exe:block_lifetime.bc.exe}))))
+    ./%{exe:block_lifetime.bc.exe}))))
 
 (alias
  (name runtest)

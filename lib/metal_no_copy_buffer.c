@@ -27,6 +27,10 @@ value ocaml_metal_new_buffer_with_bytes_no_copy(
     value invoke_addr, value release_root_addr, value root_addr) {
   CAMLparam5(device_addr, bytes_addr, length_val, options_val, invoke_addr);
   CAMLxparam2(release_root_addr, root_addr);
+  CAMLlocal1(res);
+  /* Pre-allocate the return box before objc_msgSend so no OCaml allocation can raise after Metal
+     has created the buffer and taken ownership of the deallocator block. */
+  res = caml_copy_nativeint(0);
   id device = (id)(intptr_t)Nativeint_val(device_addr);
   void *bytes = (void *)(intptr_t)Nativeint_val(bytes_addr);
   unsigned long length = (unsigned long)Int64_val(length_val);
@@ -48,7 +52,8 @@ value ocaml_metal_new_buffer_with_bytes_no_copy(
       device,
       sel_registerName("newBufferWithBytesNoCopy:length:options:deallocator:"),
       bytes, length, options, deallocator);
-  CAMLreturn(caml_copy_nativeint((intptr_t)buf));
+  Nativeint_val(res) = (intnat)(intptr_t)buf;
+  CAMLreturn(res);
 }
 
 value ocaml_metal_new_buffer_with_bytes_no_copy_bc(value *argv, int argn) {
