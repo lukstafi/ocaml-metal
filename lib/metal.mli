@@ -782,14 +782,18 @@ module CommandBuffer : sig
 
       The OCaml handler runs on a thread Metal owns, entering the OCaml runtime from there, so it
       can stall behind (or deadlock with) a host thread blocked in a Metal call that holds the
-      runtime lock. Keep the command buffer value reachable until the handler has run. *)
+      runtime lock. Because this API uses a ctypes global-flagged block (native trampolines are
+      deferred), keep the command buffer value reachable past Metal's last use of the block,
+      including its internal release after invocation. *)
 
   val add_completed_handler : t -> (t -> unit) -> unit
   (** Registers a block to be called when the buffer finishes execution.
 
       The OCaml handler runs on a thread Metal owns, entering the OCaml runtime from there, so it
       can stall behind (or deadlock with) a host thread blocked in a Metal call that holds the
-      runtime lock. Keep the command buffer value reachable until the handler has run. *)
+      runtime lock. Because this API uses a ctypes global-flagged block (native trampolines are
+      deferred), keep the command buffer value reachable past Metal's last use of the block,
+      including its internal release after invocation. *)
 
   val wait_until_scheduled : t -> unit
   (** Blocks the calling thread until the buffer is scheduled. *)
@@ -1152,8 +1156,9 @@ module SharedEvent : sig
 
       The OCaml handler runs on the listener's dispatch queue thread, entering the OCaml runtime
       from there, so it can stall behind (or deadlock with) a host thread blocked in a Metal call
-      that holds the runtime lock. Keep the shared event value reachable until the handler has run.
-  *)
+      that holds the runtime lock. Because this API uses a ctypes global-flagged block (native
+      trampolines are deferred), keep the shared event value reachable past Metal's last use of the
+      block, including its internal release after invocation. *)
 
   val new_shared_event_handle : t -> SharedEventHandle.t
   (** Creates a serializable handle for this shared event. See

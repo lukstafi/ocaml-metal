@@ -348,7 +348,34 @@ let test_no_copy_buffer_deallocator device =
   try_invalid ();
   drain_gc ();
   check (Atomic.get dealloc_c = 0) "deallocator unexpectedly called on failed buffer creation";
-  check (not (Weak.check w_dealloc_c 0)) "deallocator closure leaked after failed buffer creation"
+  check (not (Weak.check w_dealloc_c 0)) "deallocator closure leaked after failed buffer creation";
+
+  (* (e) Raising debug_msg_send hook must neither call nor leak the deallocator *)
+  let bytes_e, len_e = alloc_page_aligned () in
+  let dealloc_e = Atomic.make 0 in
+  let w_dealloc_e = Weak.create 1 in
+  let saved_hook = !Metal.debug_msg_send in
+  Fun.protect
+    ~finally:(fun () ->
+      Metal.debug_msg_send := saved_hook;
+      c_free bytes_e)
+    (fun () ->
+      let exception Debug_hook_failed in
+      Metal.debug_msg_send := Some (fun ~select:_ -> raise Debug_hook_failed);
+      let try_raising_hook () =
+        let d () = Atomic.incr dealloc_e in
+        Weak.set w_dealloc_e 0 (Some d);
+        match
+          Buffer.on_device_with_bytes_no_copy device ~bytes:bytes_e ~length:len_e ~deallocator:d
+            ResourceOptions.storage_mode_shared
+        with
+        | _ -> failwith "expected raising debug_msg_send hook to abort buffer creation"
+        | exception Debug_hook_failed -> ()
+      in
+      try_raising_hook ());
+  drain_gc ();
+  check (Atomic.get dealloc_e = 0) "deallocator unexpectedly called when debug_msg_send raised";
+  check (not (Weak.check w_dealloc_e 0)) "deallocator closure leaked when debug_msg_send raised"
 
 let () =
   test_block_struct_lifetime_heap_closure ();

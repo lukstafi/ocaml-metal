@@ -999,8 +999,11 @@ module Buffer = struct
 
   (* Process-lifetime root releaser invoked from [metal_no_copy_buffer.c] only after the per-buffer
      deallocator's libffi trampoline has returned, so neither the callback nor its trampoline can
-     be reclaimed while still on the call stack. *)
+     be reclaimed while still on the call stack. Explicitly root the closure via [Ctypes.Root] so
+     it cannot be collected in bytecode, where private module bindings are not retained by the
+     exported module block. *)
   let release_dealloc_root_closure (root_ptr : unit ptr) = Ctypes.Root.release root_ptr
+  let () = ignore (Ctypes.Root.create release_dealloc_root_closure)
 
   let release_dealloc_root_addr =
     coerce
@@ -1022,7 +1025,9 @@ module Buffer = struct
         (* Metal invokes the deallocator block when the MTLBuffer's retain count reaches 0, which
            may happen synchronously when any Metal owner is finalized or later on a Metal thread.
            A native Clang block (in metal_no_copy_buffer.c) owns the block literal and releases
-           [root] only after [callback]'s libffi trampoline has completely returned. *)
+           [root] only after [callback]'s libffi trampoline has completely returned. Run the debug
+           hook before allocating [root] so a raising hook cannot leak it. *)
+        (match !debug_msg_send with Some debug_fn -> debug_fn ~select | None -> ());
         let callback _pointer _length = d () in
         let invoke_addr =
           coerce
@@ -1031,15 +1036,18 @@ module Buffer = struct
             (ptr void) callback
           |> raw_address_of_ptr
         in
+        let device_addr = raw_address_of_ptr (to_voidp device) in
+        let bytes_addr = raw_address_of_ptr bytes in
+        let length_u64 = Unsigned.ULong.to_int64 (Unsigned.ULong.of_int length) in
+        let options_u64 = Unsigned.ULong.to_int64 options in
         let root = Ctypes.Root.create callback in
-        (match !debug_msg_send with Some debug_fn -> debug_fn ~select | None -> ());
         let raw_id =
-          new_buffer_with_bytes_no_copy_raw
-            (raw_address_of_ptr (to_voidp device))
-            (raw_address_of_ptr bytes)
-            (Unsigned.ULong.to_int64 (Unsigned.ULong.of_int length))
-            (Unsigned.ULong.to_int64 options)
-            invoke_addr release_dealloc_root_addr (raw_address_of_ptr root)
+          try
+            new_buffer_with_bytes_no_copy_raw device_addr bytes_addr length_u64 options_u64
+              invoke_addr release_dealloc_root_addr (raw_address_of_ptr root)
+          with exn ->
+            Ctypes.Root.release root;
+            raise exn
         in
         ignore (Sys.opaque_identity device);
         ignore (Sys.opaque_identity bytes);
