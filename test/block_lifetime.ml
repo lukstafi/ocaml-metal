@@ -35,6 +35,13 @@ let wait_until ~timeout_s pred =
   in
   loop ()
 
+(* Wait for a weak cell to clear across major GCs, yielding via [Thread.delay] so a Metal thread
+   that just ran a deallocator can finish its post-return root release. *)
+let wait_until_collected ~timeout_s weak =
+  wait_until ~timeout_s (fun () ->
+      Gc.full_major ();
+      not (Weak.check weak 0))
+
 let block_copy = foreign "_Block_copy" (ptr void @-> returning (ptr void))
 let block_release = foreign "_Block_release" (ptr void @-> returning void)
 let getpagesize = foreign "getpagesize" (void @-> returning int)
@@ -238,8 +245,9 @@ let test_no_copy_buffer_deallocator device =
   drain_gc ();
   check (Atomic.get dealloc_a = 1)
     (Printf.sprintf "expected 1 deallocator call after buffer drop, got %d" (Atomic.get dealloc_a));
-  drain_gc ();
-  check (not (Weak.check w_dealloc_a 0)) "deallocator closure leaked after synchronous release";
+  check
+    (wait_until_collected ~timeout_s:5.0 w_dealloc_a)
+    "deallocator closure leaked after synchronous release";
 
   (* (b) Metal command buffer retains MTLBuffer past OCaml Buffer.t collection *)
   let queue = CommandQueue.on_device device in
@@ -282,10 +290,49 @@ let test_no_copy_buffer_deallocator device =
     (Printf.sprintf "expected 1 deallocator call after command buffer finished, got %d"
        (Atomic.get dealloc_b));
   check (Atomic.get saw_gpu_fill) "GPU blit fill did not write expected byte before deallocation";
-  drain_gc ();
-  check (not (Weak.check w_dealloc_b 0)) "deallocator closure leaked after deferred Metal release";
+  check
+    (wait_until_collected ~timeout_s:5.0 w_dealloc_b)
+    "deallocator closure leaked after deferred Metal release";
 
-  (* (c) Failed creation (null pointer / zero length) must neither call nor leak the deallocator *)
+  (* (c) Discarding an uncommitted CommandBuffer that retains a no-copy buffer: its finalizer drops
+     the last retain on MTLBuffer and must not deadlock when invoking the deallocator. *)
+  let cb_uncommitted = ref (Some (CommandBuffer.on_queue queue)) in
+  let bytes_u, len_u = alloc_page_aligned () in
+  let dealloc_u = Atomic.make 0 in
+  let w_dealloc_u = Weak.create 1 in
+  let encode_uncommitted () =
+    let d () =
+      Atomic.incr dealloc_u;
+      c_free bytes_u
+    in
+    Weak.set w_dealloc_u 0 (Some d);
+    let buf =
+      Buffer.on_device_with_bytes_no_copy device ~bytes:bytes_u ~length:len_u ~deallocator:d
+        ResourceOptions.storage_mode_shared
+    in
+    let blit = BlitCommandEncoder.on_buffer (Option.get !cb_uncommitted) in
+    BlitCommandEncoder.fill_buffer blit buf { Range.location = 0; length = len_u } ~value:0x33;
+    BlitCommandEncoder.end_encoding blit
+  in
+  encode_uncommitted ();
+  drain_gc ();
+  poison_c_heap ();
+  check (Atomic.get dealloc_u = 0)
+    (Printf.sprintf "deallocator fired while uncommitted command buffer was still live (%d)"
+       (Atomic.get dealloc_u));
+  (* Discard the uncommitted command buffer without committing it. *)
+  ignore (Sys.opaque_identity !cb_uncommitted);
+  cb_uncommitted := None;
+  drain_gc ();
+  check
+    (wait_until ~timeout_s:5.0 (fun () -> Atomic.get dealloc_u = 1))
+    (Printf.sprintf "expected 1 deallocator call after discarding uncommitted command buffer, got %d"
+       (Atomic.get dealloc_u));
+  check
+    (wait_until_collected ~timeout_s:5.0 w_dealloc_u)
+    "deallocator closure leaked after uncommitted command buffer drop";
+
+  (* (d) Failed creation (null pointer / zero length) must neither call nor leak the deallocator *)
   let dealloc_c = Atomic.make 0 in
   let w_dealloc_c = Weak.create 1 in
   let try_invalid () =

@@ -436,7 +436,11 @@ module Buffer : sig
 
       If [deallocator] is provided, Metal invokes it when the underlying [MTLBuffer] is deallocated,
       which may occur on a thread Metal owns (entering the OCaml runtime from there, so it can stall
-      behind or deadlock with a host thread blocked in a Metal call that holds the runtime lock). *)
+      behind or deadlock with a host thread blocked in a Metal call that holds the runtime lock).
+      Because the deallocator closure is rooted until Metal invokes it, [deallocator] must not
+      retain the returned {!t} (even indirectly through a mutable cell or record) — capture only the
+      backing memory to be freed, otherwise the buffer can never become unreachable and both will
+      leak. *)
 
   val length : t -> int
   (** Gets the length of the buffer in bytes. *)
