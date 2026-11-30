@@ -51,6 +51,16 @@ let make_nserror ~domain ~code ?description () =
 
 let failf fmt = Printf.ksprintf failwith fmt
 
+let contains_substring ~needle haystack =
+  let nlen = String.length needle in
+  let hlen = String.length haystack in
+  let rec loop i =
+    if i + nlen > hlen then false
+    else if String.equal (String.sub haystack i nlen) needle then true
+    else loop (i + 1)
+  in
+  loop 0
+
 let test_completed_command_buffer () =
   let device = Device.create_system_default () in
   let queue = CommandQueue.on_device device in
@@ -225,10 +235,84 @@ let test_error_code_roundtrip () =
         failf "Code.sexp_of_t mismatch for %Ld: got %s, expected %s" n sexp expected_sexp)
     cases
 
+let test_command_buffer_get_error_info_non_nil () =
+  let device = Device.create_system_default () in
+  let queue = CommandQueue.on_device device in
+  let cmd_buffer = CommandBuffer.on_queue queue in
+  CommandBuffer.commit cmd_buffer;
+  CommandBuffer.wait_until_completed cmd_buffer;
+
+  let raw_device =
+    Foreign.foreign "MTLCreateSystemDefaultDevice" (void @-> returning Runtime.Objc.id) ()
+    |> Runtime.gc_autorelease
+  in
+  let raw_queue =
+    msg_send ~self:raw_device ~select:"newCommandQueue" ~typ:(returning Runtime.Objc.id)
+    |> Runtime.gc_autorelease
+  in
+  let raw_cmd_buf =
+    msg_send ~self:raw_queue ~select:"commandBuffer" ~typ:(returning Runtime.Objc.id)
+  in
+  let cls = Runtime.Object.get_class raw_cmd_buf in
+  ignore (Sys.opaque_identity (raw_device, raw_queue));
+  let meth = Runtime.Class.get_instance_method cls (Runtime.selector "error") in
+  if is_null meth then failwith "could not locate MTLCommandBuffer -error method";
+
+  let page_fault =
+    make_nserror ~domain:CommandBuffer.Error.error_domain ~code:3L
+      ~description:"GPU address fault test" ()
+  in
+  let module Error_imp =
+    (val Foreign.dynamic_funptr (Runtime.Objc.id @-> Runtime.Objc._SEL @-> returning Runtime.Objc.id))
+  in
+  let stub = Error_imp.of_fun (fun _self _cmd -> page_fault) in
+  let set_imp =
+    Foreign.foreign "method_setImplementation"
+      (Runtime.Objc._Method @-> Error_imp.t @-> returning Runtime.Objc._IMP)
+  in
+  let restore_imp =
+    Foreign.foreign "method_setImplementation"
+      (Runtime.Objc._Method @-> Runtime.Objc._IMP @-> returning Runtime.Objc._IMP)
+  in
+  let old_imp = set_imp meth stub in
+  Fun.protect
+    ~finally:(fun () ->
+      ignore (restore_imp meth old_imp);
+      Error_imp.free stub)
+    (fun () ->
+      Gc.full_major ();
+      (match CommandBuffer.get_error_info cmd_buffer with
+      | None -> failwith "expected Some from CommandBuffer.get_error_info"
+      | Some { domain; code; localized_description } ->
+          if not (String.equal domain CommandBuffer.Error.error_domain) then
+            failf "get_error_info domain mismatch: got %S" domain;
+          if not (Int64.equal code 3L) then failf "get_error_info code mismatch: got %Ld" code;
+          if not (String.equal localized_description "GPU address fault test") then
+            failf "get_error_info description mismatch: got %S" localized_description);
+      (match CommandBuffer.get_error cmd_buffer with
+      | Some "GPU address fault test" -> ()
+      | other ->
+          failf "expected legacy get_error to match, got %s"
+            (match other with None -> "None" | Some s -> Printf.sprintf "Some %S" s));
+      let sexp = Sexplib0.Sexp.to_string (CommandBuffer.sexp_of_t cmd_buffer) in
+      let expected_fragment =
+        "(error(((domain MTLCommandBufferErrorDomain)(code 3)(localized_description\"GPU address \
+         fault test\"))))"
+      in
+      if not (contains_substring ~needle:expected_fragment sexp) then
+        failf "CommandBuffer.sexp_of_t missing structured error: %s" sexp);
+  ignore (Sys.opaque_identity page_fault);
+  match CommandBuffer.get_error_info cmd_buffer with
+  | None -> ()
+  | Some err ->
+      failf "expected None after restoring error IMP, got %s"
+        (Sexplib0.Sexp.to_string (CommandBuffer.Error.sexp_of_t err))
+
 let () =
   test_completed_command_buffer ();
   test_error_domain_matches_metal_symbol ();
   test_nil_nserror ();
   test_foundation_nserror_accessors ();
   test_real_metal_nserror ();
-  test_error_code_roundtrip ()
+  test_error_code_roundtrip ();
+  test_command_buffer_get_error_info_non_nil ()
