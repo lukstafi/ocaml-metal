@@ -601,20 +601,32 @@ let test_prebound_runtime_helpers () =
     "Class.add_ivar unexpectedly succeeded for duplicate ivar";
   Runtime.Objc.register_class cls;
   let extra_bytes_n = 512 in
+  let extra_bytes = Unsigned.Size_t.of_int extra_bytes_n in
+  let zero_bytes = Unsigned.Size_t.of_int 0 in
   let extra_cls =
-    Runtime.Objc.allocate_class ~extra_bytes:(Unsigned.Size_t.of_int extra_bytes_n) ~superclass
-      "OcamlMetalTestPrebindExtraBytes"
+    Runtime.Objc.allocate_class ~extra_bytes ~superclass "OcamlMetalTestPrebindExtraBytes"
   in
   if is_null extra_cls then
     failwith "Objc.allocate_class ~extra_bytes returned null for fresh class";
   let extra_cls_sz = Unsigned.Size_t.to_int (ref_malloc_size (to_voidp extra_cls)) in
-  Printf.eprintf "allocate_class malloc_size: default=%d, extra_bytes(%d)=%d\n%!" base_cls_sz
-    extra_bytes_n extra_cls_sz;
-  check (base_cls_sz > 0 && extra_cls_sz >= base_cls_sz + extra_bytes_n)
-    (Printf.sprintf
-       "Objc.allocate_class did not reserve extra_bytes=%d (default malloc_size=%d, extra=%d)"
-       extra_bytes_n base_cls_sz extra_cls_sz);
   Runtime.Objc.register_class extra_cls;
+  let ref_cls_0 = ref_allocate_class superclass "OcamlMetalTestPrebindRefBase" zero_bytes in
+  if is_null ref_cls_0 then failwith "ref objc_allocateClassPair(0) returned null";
+  let ref_cls_0_sz = Unsigned.Size_t.to_int (ref_malloc_size (to_voidp ref_cls_0)) in
+  Runtime.Objc.register_class ref_cls_0;
+  let ref_cls_extra = ref_allocate_class superclass "OcamlMetalTestPrebindRefExtra" extra_bytes in
+  if is_null ref_cls_extra then failwith "ref objc_allocateClassPair(extra) returned null";
+  let ref_cls_extra_sz = Unsigned.Size_t.to_int (ref_malloc_size (to_voidp ref_cls_extra)) in
+  Runtime.Objc.register_class ref_cls_extra;
+  Printf.eprintf "allocate_class malloc_size: default=%d (ref %d), extra_bytes(%d)=%d (ref %d)\n%!"
+    base_cls_sz ref_cls_0_sz extra_bytes_n extra_cls_sz ref_cls_extra_sz;
+  if ref_cls_0_sz <> ref_cls_extra_sz then (
+    check (base_cls_sz = ref_cls_0_sz)
+      (Printf.sprintf "Objc.allocate_class default malloc_size=%d differed from ref %d" base_cls_sz
+         ref_cls_0_sz);
+    check (extra_cls_sz = ref_cls_extra_sz)
+      (Printf.sprintf "Objc.allocate_class ~extra_bytes:%d malloc_size=%d differed from ref %d"
+         extra_bytes_n extra_cls_sz ref_cls_extra_sz));
   let inst = Runtime.new_object cls_name in
   let ivar = Runtime.Class.get_instance_variable cls ivar_name in
   if is_null ivar then failwith "Class.get_instance_variable returned null for registered ivar";
@@ -674,7 +686,6 @@ let test_prebound_runtime_helpers () =
           (not (Runtime.Class.add_ivar ~self:cls ~name:"late_ivar" ~size:id_size ~enc:id_enc))
           "Class.add_ivar succeeded on registered class")
   in
-  let zero_bytes = Unsigned.Size_t.of_int 0 in
   let w_ref_alloc_cls =
     words_per_call ~iters:2000 (fun () ->
         check
@@ -689,32 +700,17 @@ let test_prebound_runtime_helpers () =
   in
   Runtime.Object.set_ivar ~self:inst ~ivar (from_voidp Runtime.Objc.objc_object null);
   ignore (Sys.opaque_identity (inst, v1, v2));
-  Printf.eprintf "Object.get_ivar words/call: %.2f (pre-bound baseline: %.2f)\n%!" w_get_ivar
-    w_ref_get_ivar;
-  Printf.eprintf "Object.set_ivar words/call: %.2f (pre-bound baseline: %.2f)\n%!" w_set_ivar
-    w_ref_set_ivar;
-  Printf.eprintf "Object.set_instance_variable words/call: %.2f (pre-bound baseline: %.2f)\n%!" w_siv
-    w_ref_siv;
-  Printf.eprintf "Class.add_ivar words/call: %.2f (pre-bound baseline: %.2f)\n%!" w_add_ivar
-    w_ref_add_ivar;
-  Printf.eprintf "Objc.allocate_class words/call: %.2f (pre-bound baseline: %.2f)\n%!" w_alloc_cls
-    w_ref_alloc_cls;
-  check (w_get_ivar <= w_ref_get_ivar +. max_overhead_words)
-    (Printf.sprintf "Object.get_ivar allocated %.2f words/call (baseline %.2f + %.2f)" w_get_ivar
-       w_ref_get_ivar max_overhead_words);
-  check (w_set_ivar <= w_ref_set_ivar +. max_overhead_words)
-    (Printf.sprintf "Object.set_ivar allocated %.2f words/call (baseline %.2f + %.2f)" w_set_ivar
-       w_ref_set_ivar max_overhead_words);
-  check (w_siv <= w_ref_siv +. max_overhead_words)
-    (Printf.sprintf
-       "Object.set_instance_variable allocated %.2f words/call (baseline %.2f + %.2f)" w_siv
-       w_ref_siv max_overhead_words);
-  check (w_add_ivar <= w_ref_add_ivar +. max_overhead_words)
-    (Printf.sprintf "Class.add_ivar allocated %.2f words/call (baseline %.2f + %.2f)" w_add_ivar
-       w_ref_add_ivar max_overhead_words);
-  check (w_alloc_cls <= w_ref_alloc_cls +. max_overhead_words)
-    (Printf.sprintf "Objc.allocate_class allocated %.2f words/call (baseline %.2f + %.2f)" w_alloc_cls
-       w_ref_alloc_cls max_overhead_words)
+  let check_alloc name measured baseline =
+    Printf.eprintf "%s words/call: %.2f (pre-bound baseline: %.2f)\n%!" name measured baseline;
+    check (measured <= baseline +. max_overhead_words)
+      (Printf.sprintf "%s allocated %.2f words/call (baseline %.2f + %.2f)" name measured baseline
+         max_overhead_words)
+  in
+  check_alloc "Object.get_ivar" w_get_ivar w_ref_get_ivar;
+  check_alloc "Object.set_ivar" w_set_ivar w_ref_set_ivar;
+  check_alloc "Object.set_instance_variable" w_siv w_ref_siv;
+  check_alloc "Class.add_ivar" w_add_ivar w_ref_add_ivar;
+  check_alloc "Objc.allocate_class" w_alloc_cls w_ref_alloc_cls
 
 let () =
   test_selector_memoization ();
