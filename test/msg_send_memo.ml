@@ -728,73 +728,88 @@ let words_per_call_with_finalisers ~iters f =
   (b1 -. b0) /. bytes_per_word /. float_of_int iters
 
 let test_prebound_metal_device_helpers () =
-  let dev1 = Metal.Device.create_system_default () in
-  let dev2 = Metal.Device.create_system_default () in
-  let attrs1 = Metal.Device.get_attributes dev1 in
-  let attrs2 = Metal.Device.get_attributes dev2 in
-  check (String.length attrs1.name > 0)
-    "Metal.Device.create_system_default returned device with empty name";
-  check
-    (Unsigned.ULLong.compare attrs1.registry_id attrs2.registry_id = 0
-    && String.equal attrs1.name attrs2.name)
-    "Metal.Device.create_system_default returned inconsistent device attributes across calls";
-  let devices1 = Metal.Device.copy_all_devices () in
-  let devices2 = Metal.Device.copy_all_devices () in
-  check (Array.length devices1 > 0) "Metal.Device.copy_all_devices returned empty array";
-  check
-    (Array.length devices1 = Array.length devices2)
-    (Printf.sprintf "Metal.Device.copy_all_devices length changed across calls (%d vs %d)"
-       (Array.length devices1) (Array.length devices2));
-  let has_default =
-    Array.exists
-      (fun d ->
-        let a = Metal.Device.get_attributes d in
-        Unsigned.ULLong.compare a.registry_id attrs1.registry_id = 0
-        && String.equal a.name attrs1.name)
-      devices1
-  in
-  check has_default "Metal.Device.copy_all_devices did not include the system default device";
-  let expected_count = Array.length devices1 in
   let sel_release = Runtime.selector "release" in
-  let sel_count = Runtime.selector "count" in
-  let sel_object_at_index = Runtime.selector "objectAtIndex:" in
-  let iters = 500 in
-  let w_ref_default =
-    words_per_call ~iters (fun () ->
-        let d = ref_create_system_default () in
-        if Runtime.is_nil d then failwith "ref MTLCreateSystemDefaultDevice returned nil";
-        ref_send_void d sel_release)
-  in
-  let w_default =
-    words_per_call_with_finalisers ~iters (fun () ->
-        let d = Metal.Device.create_system_default () in
-        ignore (Sys.opaque_identity d))
-  in
-  let w_ref_all =
-    words_per_call ~iters (fun () ->
-        let arr = ref_copy_all_devices () in
-        if Runtime.is_nil arr then failwith "ref MTLCopyAllDevices returned nil";
-        let n =
-          Unsigned.Size_t.to_int
-            (Runtime.Objc.msg_send ~self:arr ~cmd:sel_count ~typ:(returning size_t))
-        in
-        check (n = expected_count) "ref MTLCopyAllDevices count mismatch";
-        let xs =
-          Array.init n (fun i ->
-              Runtime.Objc.msg_send ~self:arr ~cmd:sel_object_at_index
-                ~typ:(ulong @-> returning Runtime.Objc.id)
-                (Unsigned.ULong.of_int i))
-        in
-        ignore (Sys.opaque_identity xs);
-        ref_send_void arr sel_release)
-  in
-  let w_all =
-    words_per_call_with_finalisers ~iters (fun () ->
-        let xs = Metal.Device.copy_all_devices () in
-        check (Array.length xs = expected_count) "Metal.Device.copy_all_devices loop count mismatch")
-  in
-  check_alloc "Metal.Device.create_system_default" w_default w_ref_default;
-  check_alloc "Metal.Device.copy_all_devices" w_all w_ref_all
+  let probe = ref_create_system_default () in
+  if Runtime.is_nil probe then (
+    Printf.eprintf "no Metal device available; skipping Metal.Device allocation checks\n%!";
+    let got_expected_error =
+      try
+        ignore (Metal.Device.create_system_default ());
+        false
+      with Failure msg ->
+        String.equal msg "Failed to create object via MTLCreateSystemDefaultDevice"
+    in
+    check got_expected_error "Metal.Device.create_system_default did not raise expected nil failure")
+  else (
+    ref_send_void probe sel_release;
+    let dev1 = Metal.Device.create_system_default () in
+    let dev2 = Metal.Device.create_system_default () in
+    let attrs1 = Metal.Device.get_attributes dev1 in
+    let attrs2 = Metal.Device.get_attributes dev2 in
+    check (String.length attrs1.name > 0)
+      "Metal.Device.create_system_default returned device with empty name";
+    check
+      (Unsigned.ULLong.compare attrs1.registry_id attrs2.registry_id = 0
+      && String.equal attrs1.name attrs2.name)
+      "Metal.Device.create_system_default returned inconsistent device attributes across calls";
+    let devices1 = Metal.Device.copy_all_devices () in
+    let devices2 = Metal.Device.copy_all_devices () in
+    check (Array.length devices1 > 0) "Metal.Device.copy_all_devices returned empty array";
+    check
+      (Array.length devices1 = Array.length devices2)
+      (Printf.sprintf "Metal.Device.copy_all_devices length changed across calls (%d vs %d)"
+         (Array.length devices1) (Array.length devices2));
+    let has_default =
+      Array.exists
+        (fun d ->
+          let a = Metal.Device.get_attributes d in
+          Unsigned.ULLong.compare a.registry_id attrs1.registry_id = 0
+          && String.equal a.name attrs1.name)
+        devices1
+    in
+    check has_default "Metal.Device.copy_all_devices did not include the system default device";
+    let expected_count = Array.length devices1 in
+    let sel_count = Runtime.selector "count" in
+    let sel_object_at_index = Runtime.selector "objectAtIndex:" in
+    let iters = 500 in
+    let w_ref_default =
+      words_per_call ~iters (fun () ->
+          let d = ref_create_system_default () in
+          if Runtime.is_nil d then failwith "ref MTLCreateSystemDefaultDevice returned nil";
+          ref_send_void d sel_release)
+    in
+    let w_default =
+      words_per_call_with_finalisers ~iters (fun () ->
+          let d = Metal.Device.create_system_default () in
+          ignore (Sys.opaque_identity d))
+    in
+    let w_ref_all =
+      words_per_call ~iters (fun () ->
+          let arr = ref_copy_all_devices () in
+          if Runtime.is_nil arr then failwith "ref MTLCopyAllDevices returned nil";
+          let n =
+            Unsigned.Size_t.to_int
+              (Runtime.Objc.msg_send ~self:arr ~cmd:sel_count ~typ:(returning size_t))
+          in
+          check (n = expected_count) "ref MTLCopyAllDevices count mismatch";
+          let xs =
+            Array.init n (fun i ->
+                Runtime.Objc.msg_send ~self:arr ~cmd:sel_object_at_index
+                  ~typ:(ulong @-> returning Runtime.Objc.id)
+                  (Unsigned.ULong.of_int i))
+          in
+          ignore (Sys.opaque_identity xs);
+          ref_send_void arr sel_release)
+    in
+    let w_all =
+      words_per_call_with_finalisers ~iters (fun () ->
+          let xs = Metal.Device.copy_all_devices () in
+          check
+            (Array.length xs = expected_count)
+            "Metal.Device.copy_all_devices loop count mismatch")
+    in
+    check_alloc "Metal.Device.create_system_default" w_default w_ref_default;
+    check_alloc "Metal.Device.copy_all_devices" w_all w_ref_all)
 
 let () =
   test_selector_memoization ();
