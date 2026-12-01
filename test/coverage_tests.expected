@@ -28,8 +28,6 @@ Language version version_2_4: Version_2_4
 Language version version_3_0: Version_3_0
 Language version version_3_1: Version_3_1
 Language version version_3_2: Version_3_2
-Scheduled handler called
-Completed handler called
 Scheduled handler was called: true
 Completed handler was called: true
 Debug functions executed successfully

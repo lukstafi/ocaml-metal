@@ -1,10 +1,9 @@
 (library
  (public_name metal)
- (flags :standard -ccopt "-framework CoreGraphics" -ccopt "-framework Metal")
  (modules metal)
  (foreign_stubs
   (language c)
   (names metal_log_buffer metal_no_copy_buffer)
   (flags :standard -fblocks))
- (c_library_flags -lobjc)
+ (c_library_flags -lobjc -framework CoreGraphics -framework Metal)
  (libraries sexplib0 runtime))

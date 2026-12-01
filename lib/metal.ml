@@ -288,6 +288,12 @@ let gc ~select obj =
   if Runtime.is_nil obj then failwith @@ "Failed to create object via " ^ select;
   gc_release_suspended obj
 
+(* For selectors that return an autoreleased (or otherwise non-owned) object, such as
+   [commandBuffer] or [computeCommandEncoder]: [create] runs inside a local autorelease pool and the
+   result is retained before the pool drains, so the GC finaliser owns exactly one reference whatever
+   autorelease pool, if any, the calling thread has in place. *)
+let gc_unowned ~select create = gc ~select (Runtime.own_autoreleased create)
+
 (* Same as Runtime.new_object, but with nil check and releases with the runtime lock dropped. *)
 let new_gc ~class_name =
   let obj = Runtime.alloc_object class_name in
@@ -1586,16 +1592,16 @@ module CommandBuffer = struct
   let on_queue (queue : CommandQueue.t) : t =
     (* queue is now payload *)
     let select = "commandBuffer" in
-    let id = msg_send ~self:queue.id ~select ~typ:(returning id) in
+    let id = gc_unowned ~select (fun () -> msg_send ~self:queue.id ~select ~typ:(returning id)) in
     (* The command buffer should keep the queue's lifetime alive *)
-    { id = gc ~select id; lifetime = queue.lifetime }
+    { id; lifetime = queue.lifetime }
 
   let on_queue_with_unretained_references (queue : CommandQueue.t) : t =
     (* queue is now payload *)
     let select = "commandBufferWithUnretainedReferences" in
-    let id = msg_send ~self:queue.id ~select ~typ:(returning id) in
+    let id = gc_unowned ~select (fun () -> msg_send ~self:queue.id ~select ~typ:(returning id)) in
     (* The command buffer should keep the queue's lifetime alive *)
-    { id = gc ~select id; lifetime = queue.lifetime }
+    { id; lifetime = queue.lifetime }
 
   (* command_buffer_with_descriptor requires MTLCommandBufferDescriptor, skipping for now *)
 
@@ -1869,8 +1875,7 @@ module ComputeCommandEncoder = struct
   let on_buffer (self : CommandBuffer.t) : t =
     (* Returns ComputeCommandEncoder.t *)
     let select = "computeCommandEncoder" in
-    let encoder = msg_send ~self:self.id ~select ~typ:(returning id) in
-    gc ~select encoder
+    gc_unowned ~select (fun () -> msg_send ~self:self.id ~select ~typ:(returning id))
 
   module DispatchType = struct
     type t = Serial | Concurrent
@@ -1885,12 +1890,10 @@ module ComputeCommandEncoder = struct
   let on_buffer_with_dispatch_type (self : CommandBuffer.t) dispatch_type : t =
     (* Returns ComputeCommandEncoder.t *)
     let select = "computeCommandEncoderWithDispatchType:" in
-    let encoder =
-      msg_send ~self:self.id ~select
-        ~typ:(ulong @-> returning id)
-        (DispatchType.to_ulong dispatch_type)
-    in
-    gc ~select encoder
+    gc_unowned ~select (fun () ->
+        msg_send ~self:self.id ~select
+          ~typ:(ulong @-> returning id)
+          (DispatchType.to_ulong dispatch_type))
 
   let end_encoding (self : t) = CommandEncoder.end_encoding self
   let insert_debug_signpost (self : t) signpost = CommandEncoder.insert_debug_signpost self signpost
@@ -1974,8 +1977,7 @@ module BlitCommandEncoder = struct
     (* Correct argument type to CommandBuffer.t *)
     (* Returns BlitCommandEncoder.t *)
     let select = "blitCommandEncoder" in
-    let encoder = msg_send ~self:cmdbuf.id ~select ~typ:(returning id) in
-    gc ~select encoder
+    gc_unowned ~select (fun () -> msg_send ~self:cmdbuf.id ~select ~typ:(returning id))
 
   let end_encoding (self : t) = CommandEncoder.end_encoding self
   let insert_debug_signpost (self : t) signpost = CommandEncoder.insert_debug_signpost self signpost
@@ -2223,8 +2225,8 @@ module IndirectCommandBuffer = struct
 
   let indirect_compute_command_at_index (self : t) index : IndirectComputeCommand.t =
     let select = "indirectComputeCommandAtIndex:" in
-    let cmd = msg_send ~self ~select ~typ:(ulong @-> returning id) (Unsigned.ULong.of_int index) in
-    gc ~select cmd
+    gc_unowned ~select (fun () ->
+        msg_send ~self ~select ~typ:(ulong @-> returning id) (Unsigned.ULong.of_int index))
 
   (* Skipping indirect_render_command_at_index *)
 
