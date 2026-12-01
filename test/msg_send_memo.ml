@@ -72,6 +72,8 @@ let ref_allocate_class =
   Foreign.foreign "objc_allocateClassPair"
     (Runtime.Objc._Class @-> string @-> size_t @-> returning Runtime.Objc._Class)
 
+let ref_malloc_size = Foreign.foreign "malloc_size" (ptr void @-> returning size_t)
+
 (* Create an owned NSString via alloc + initWithUTF8String: so the OCaml gc_autorelease finaliser
    owns the single +1 retain count even for heap-backed strings on worker threads. *)
 let make_owned_nsstring s =
@@ -586,7 +588,8 @@ let test_prebound_runtime_helpers () =
   let superclass = Runtime.Objc.get_class "NSObject" in
   let cls_name = "OcamlMetalTestPrebindIvar" in
   let cls = Runtime.Objc.allocate_class ~superclass cls_name in
-  check (not (is_null cls)) "Objc.allocate_class returned null for fresh class";
+  if is_null cls then failwith "Objc.allocate_class returned null for fresh class";
+  let base_cls_sz = Unsigned.Size_t.to_int (ref_malloc_size (to_voidp cls)) in
   let id_size = Unsigned.Size_t.of_int (sizeof Runtime.Objc.id) in
   let id_enc = Runtime.Objc_type.encode_value Runtime.Objc_type.id in
   let ivar_name = "test_obj_ivar" in
@@ -597,15 +600,24 @@ let test_prebound_runtime_helpers () =
     (not (Runtime.Class.add_ivar ~self:cls ~name:ivar_name ~size:id_size ~enc:id_enc))
     "Class.add_ivar unexpectedly succeeded for duplicate ivar";
   Runtime.Objc.register_class cls;
+  let extra_bytes_n = 512 in
   let extra_cls =
-    Runtime.Objc.allocate_class ~extra_bytes:(Unsigned.Size_t.of_int 16) ~superclass
+    Runtime.Objc.allocate_class ~extra_bytes:(Unsigned.Size_t.of_int extra_bytes_n) ~superclass
       "OcamlMetalTestPrebindExtraBytes"
   in
-  check (not (is_null extra_cls)) "Objc.allocate_class ~extra_bytes returned null for fresh class";
+  if is_null extra_cls then
+    failwith "Objc.allocate_class ~extra_bytes returned null for fresh class";
+  let extra_cls_sz = Unsigned.Size_t.to_int (ref_malloc_size (to_voidp extra_cls)) in
+  Printf.eprintf "allocate_class malloc_size: default=%d, extra_bytes(%d)=%d\n%!" base_cls_sz
+    extra_bytes_n extra_cls_sz;
+  check (base_cls_sz > 0 && extra_cls_sz >= base_cls_sz + extra_bytes_n)
+    (Printf.sprintf
+       "Objc.allocate_class did not reserve extra_bytes=%d (default malloc_size=%d, extra=%d)"
+       extra_bytes_n base_cls_sz extra_cls_sz);
   Runtime.Objc.register_class extra_cls;
   let inst = Runtime.new_object cls_name in
   let ivar = Runtime.Class.get_instance_variable cls ivar_name in
-  check (not (is_null ivar)) "Class.get_instance_variable returned null for registered ivar";
+  if is_null ivar then failwith "Class.get_instance_variable returned null for registered ivar";
   check
     (is_null (Runtime.Object.get_ivar ~self:inst ~ivar))
     "freshly allocated instance ivar was not nil";
