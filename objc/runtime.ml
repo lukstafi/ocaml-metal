@@ -465,11 +465,37 @@ let alloc_object class_name = alloc (Objc.get_class class_name)
 (** Allocates an object and sends it [init] and [gc_autorelease]. *)
 let new_object class_name = alloc_object class_name |> init |> gc_autorelease
 
-(** Creates a new NSString object autoreleased by OCaml's GC. *)
+(** Creates a new NSString object released by OCaml's GC.
+
+    The string is created with [alloc] + [initWithUTF8String:], so the GC finaliser owns its single
+    +1 reference. (A convenience constructor such as [stringWithUTF8String:] returns an autoreleased,
+    non-owned object: releasing it from a finaliser over-releases it once the enclosing autorelease
+    pool drains.) *)
 let new_string =
   let send = foreign "objc_msgSend" (id @-> _SEL @-> string @-> returning id) in
-  let cmd = selector "stringWithUTF8String:" in
-  fun str -> send nsstring_class cmd str |> gc_autorelease
+  let cmd = selector "initWithUTF8String:" in
+  fun str -> send (alloc nsstring_class) cmd str |> gc_autorelease
+
+(** Pushes a new autorelease pool, returning a token for {!autorelease_pool_pop}. *)
+let autorelease_pool_push = foreign "objc_autoreleasePoolPush" (void @-> returning (ptr void))
+
+(** Pops (drains) the autorelease pool identified by the token from {!autorelease_pool_push}. *)
+let autorelease_pool_pop = foreign "objc_autoreleasePoolPop" (ptr void @-> returning void)
+
+(** [with_autorelease_pool f] runs [f ()] inside a fresh autorelease pool that is drained when [f]
+    returns or raises. *)
+let with_autorelease_pool f =
+  let pool = autorelease_pool_push () in
+  Fun.protect ~finally:(fun () -> autorelease_pool_pop pool) f
+
+(** [own_autoreleased f] runs [f ()], which returns an autoreleased (non-owned) object, inside a
+    local autorelease pool, and retains the result before the pool drains. The returned object
+    carries a +1 reference owned by the caller (e.g. for {!gc_autorelease}), whatever autorelease
+    pool, if any, the calling thread has in place. *)
+let own_autoreleased f =
+  with_autorelease_pool (fun () ->
+      let obj = f () in
+      if is_nil obj then obj else retain obj)
 
 (** Sends a message with a simple return value to an instance of a class. *)
 let msg_send cmd ~self ~args ~return =

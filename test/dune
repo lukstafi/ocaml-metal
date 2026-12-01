@@ -162,10 +162,26 @@
     "$pid = fork(); die $! unless defined $pid; if (!$pid) { exec @ARGV; die $! } $SIG{ALRM} = sub { kill 9, $pid; exit 124 }; alarm 60; waitpid($pid, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)"
     ./%{exe:block_lifetime.bc.exe}))))
 
+; NSZombieEnabled turns a message to an over-released object into a deterministic abort.
+
+(executable
+ (name autorelease_ownership)
+ (modules autorelease_ownership)
+ (libraries metal runtime ctypes ctypes.foreign threads))
+
+(rule
+ (alias runtest-autorelease_ownership)
+ (action
+  (setenv
+   NSZombieEnabled
+   YES
+   (run %{exe:autorelease_ownership.exe}))))
+
 (alias
  (name runtest)
  (deps
   (alias runtest-shared_event_wait)
+  (alias runtest-autorelease_ownership)
   (alias runtest-command_buffer_error)
   (alias runtest-msg_send_memo)
   (alias runtest-block_lifetime)))
