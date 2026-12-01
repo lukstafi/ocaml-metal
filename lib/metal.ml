@@ -308,14 +308,17 @@ module Device = struct
     let name = ocaml_string_from_nsstring device in
     Sexplib0.Sexp.Atom name
 
-  let create_system_default () =
+  let create_system_default =
     let select = "MTLCreateSystemDefaultDevice" in
-    gc ~select (Foreign.foreign select (void @-> returning id) ())
+    let raw = Foreign.foreign select (void @-> returning id) in
+    fun () -> gc ~select (raw ())
 
-  let copy_all_devices () =
+  let copy_all_devices =
     let select = "MTLCopyAllDevices" in
-    let devices_nsarray = gc ~select (Foreign.foreign select (void @-> returning id) ()) in
-    from_nsarray devices_nsarray
+    let raw = Foreign.foreign select (void @-> returning id) in
+    fun () ->
+      let devices_nsarray = gc ~select (raw ()) in
+      from_nsarray devices_nsarray
 
   module GPUFamily = struct
     type t =
