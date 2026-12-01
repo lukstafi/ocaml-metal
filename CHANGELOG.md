@@ -6,11 +6,21 @@
 
 - `LogState.add_buffered_log_handler` and `LogState.drain_log_buffer`: a native (C) `MTLLogState` handler that copies shader log messages into a mutex-protected buffer, drained on the host thread. No OCaml code runs on Metal's dispatch threads (ahrefs/ocannl#1594).
 
+- `Runtime.with_autorelease_pool`, `Runtime.autorelease_pool_push` / `autorelease_pool_pop` (bindings to `objc_autoreleasePoolPush` / `objc_autoreleasePoolPop`), and `Runtime.own_autoreleased`, which turns an autoreleased (non-owned) result into a +1 reference by retaining it inside a local autorelease pool.
+
 ### Changed
 
 - `LogState.add_log_handler`'s documentation steers callers to `add_buffered_log_handler`: it runs the OCaml handler on a Metal dispatch thread. It is deliberately not `[@@ocaml.deprecated]`, so clients that build with alerts as errors keep compiling.
 
 ### Fixed
+
+- `Runtime.new_string` created its `NSString` with `+stringWithUTF8String:`, which returns an autoreleased (non-owned) object, and then attached a release finaliser to it. Heap-backed strings (too long for a tagged pointer) were released twice once an enclosing autorelease pool drained: an explicit pool, or a worker thread's implicit pool at thread exit. It now uses `alloc` + `initWithUTF8String:`, so the finaliser owns the only reference (#17).
+
+- The same over-release affected `CommandBuffer.on_queue`, `CommandBuffer.on_queue_with_unretained_references`, `ComputeCommandEncoder.on_buffer`, `ComputeCommandEncoder.on_buffer_with_dispatch_type`, and `BlitCommandEncoder.on_buffer`: Metal returns these objects autoreleased. `IndirectCommandBuffer.indirect_compute_command_at_index` released a reference it never owned. All of them now create the object inside a local autorelease pool and retain it before the pool drains. Code that creates them inside an autorelease pool or on a worker thread no longer crashes or corrupts memory, and code with no pool still does not leak. A new regression test, `test/autorelease_ownership.ml`, runs under `NSZombieEnabled=YES`.
+
+- Moved the `-framework CoreGraphics` / `-framework Metal` link flags from `(flags (-ccopt ...))` to `(c_library_flags ...)`. `dllmetal_stubs.so` now links the frameworks itself, so plain bytecode programs (`(modes byte)`, loading the stubs dynamically) get Metal loaded. Builds no longer print `clang: warning: -framework ...: 'linker' input unused` (#18).
+
+- `test/coverage_tests.ml` read its command-buffer handler flags right after `wait_until_completed`, which can return before the completion handler has finished. The handlers now only set `Atomic.t` flags, and the test waits for both on the main thread before printing (#19).
 
 - Added explicit `(modules <name>)` fields to all `(executable)` stanzas in `test/dune` so each test executable owns only its own module rather than sharing `:standard` across all 12 test files, fixing missing `.cmi` interface errors during `dune build @check` / `dune build @check @install` and module-overlap errors in `dune describe` (#11).
 
