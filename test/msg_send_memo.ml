@@ -6,12 +6,13 @@ let drain_gc () =
   Gc.full_major ();
   Gc.full_major ()
 
-let words_per_call ~iters f =
+let words_per_call ?(drain_finalisers = false) ~iters f =
   drain_gc ();
   let b0 = Gc.allocated_bytes () in
   for _ = 1 to iters do
     f ()
   done;
+  if drain_finalisers then drain_gc ();
   let b1 = Gc.allocated_bytes () in
   (b1 -. b0) /. bytes_per_word /. float_of_int iters
 
@@ -717,16 +718,6 @@ let test_prebound_runtime_helpers () =
   check_alloc "Class.add_ivar" w_add_ivar w_ref_add_ivar;
   check_alloc "Objc.allocate_class" w_alloc_cls w_ref_alloc_cls
 
-let words_per_call_with_finalisers ~iters f =
-  drain_gc ();
-  let b0 = Gc.allocated_bytes () in
-  for _ = 1 to iters do
-    f ()
-  done;
-  drain_gc ();
-  let b1 = Gc.allocated_bytes () in
-  (b1 -. b0) /. bytes_per_word /. float_of_int iters
-
 let test_prebound_metal_device_helpers () =
   let sel_release = Runtime.selector "release" in
   let probe = ref_create_system_default () in
@@ -755,10 +746,41 @@ let test_prebound_metal_device_helpers () =
     let devices1 = Metal.Device.copy_all_devices () in
     let devices2 = Metal.Device.copy_all_devices () in
     check (Array.length devices1 > 0) "Metal.Device.copy_all_devices returned empty array";
+    let sel_count = Runtime.selector "count" in
+    let sel_object_at_index = Runtime.selector "objectAtIndex:" in
+    let sel_registry_id = Runtime.selector "registryID" in
+    let sorted_registry_ids_of_devices ds =
+      let ids = Array.map (fun d -> (Metal.Device.get_attributes d).registry_id) ds in
+      Array.sort Unsigned.ULLong.compare ids;
+      ids
+    in
+    let ref_arr = ref_copy_all_devices () in
+    if Runtime.is_nil ref_arr then failwith "ref MTLCopyAllDevices returned nil";
+    let ref_count =
+      Unsigned.Size_t.to_int
+        (Runtime.Objc.msg_send ~self:ref_arr ~cmd:sel_count ~typ:(returning size_t))
+    in
+    let ref_ids =
+      Array.init ref_count (fun i ->
+          let d =
+            Runtime.Objc.msg_send ~self:ref_arr ~cmd:sel_object_at_index
+              ~typ:(ulong @-> returning Runtime.Objc.id)
+              (Unsigned.ULong.of_int i)
+          in
+          Runtime.Objc.msg_send ~self:d ~cmd:sel_registry_id ~typ:(returning ullong))
+    in
+    ref_send_void ref_arr sel_release;
+    Array.sort Unsigned.ULLong.compare ref_ids;
+    let equal_ids a b =
+      Array.length a = Array.length b
+      && Array.for_all2 (fun x y -> Unsigned.ULLong.compare x y = 0) a b
+    in
     check
-      (Array.length devices1 = Array.length devices2)
-      (Printf.sprintf "Metal.Device.copy_all_devices length changed across calls (%d vs %d)"
-         (Array.length devices1) (Array.length devices2));
+      (equal_ids (sorted_registry_ids_of_devices devices1) ref_ids)
+      "Metal.Device.copy_all_devices registry IDs differed from raw MTLCopyAllDevices";
+    check
+      (equal_ids (sorted_registry_ids_of_devices devices2) ref_ids)
+      "Metal.Device.copy_all_devices registry IDs differed on second call";
     let has_default =
       Array.exists
         (fun d ->
@@ -769,8 +791,6 @@ let test_prebound_metal_device_helpers () =
     in
     check has_default "Metal.Device.copy_all_devices did not include the system default device";
     let expected_count = Array.length devices1 in
-    let sel_count = Runtime.selector "count" in
-    let sel_object_at_index = Runtime.selector "objectAtIndex:" in
     let iters = 500 in
     let w_ref_default =
       words_per_call ~iters (fun () ->
@@ -779,7 +799,7 @@ let test_prebound_metal_device_helpers () =
           ref_send_void d sel_release)
     in
     let w_default =
-      words_per_call_with_finalisers ~iters (fun () ->
+      words_per_call ~drain_finalisers:true ~iters (fun () ->
           let d = Metal.Device.create_system_default () in
           ignore (Sys.opaque_identity d))
     in
@@ -802,7 +822,7 @@ let test_prebound_metal_device_helpers () =
           ref_send_void arr sel_release)
     in
     let w_all =
-      words_per_call_with_finalisers ~iters (fun () ->
+      words_per_call ~drain_finalisers:true ~iters (fun () ->
           let xs = Metal.Device.copy_all_devices () in
           check
             (Array.length xs = expected_count)
