@@ -52,6 +52,26 @@ let ref_send_super_vo =
   Foreign.foreign "objc_msgSendSuper"
     (ptr Runtime.Objc.Objc_super.t @-> Runtime.Objc._SEL @-> returning Runtime.Objc.id)
 
+let ref_get_ivar =
+  Foreign.foreign "object_getIvar"
+    (Runtime.Objc.id @-> Runtime.Objc._Ivar @-> returning Runtime.Objc.id)
+
+let ref_set_ivar =
+  Foreign.foreign "object_setIvar"
+    (Runtime.Objc.id @-> Runtime.Objc._Ivar @-> Runtime.Objc.id @-> returning void)
+
+let ref_set_instance_variable =
+  Foreign.foreign "object_setInstanceVariable"
+    (Runtime.Objc.id @-> string @-> ptr void @-> returning Runtime.Objc._Ivar)
+
+let ref_add_ivar =
+  Foreign.foreign "class_addIvar"
+    (Runtime.Objc._Class @-> string @-> size_t @-> uint8_t @-> Runtime.Objc._Enc @-> returning bool)
+
+let ref_allocate_class =
+  Foreign.foreign "objc_allocateClassPair"
+    (Runtime.Objc._Class @-> string @-> size_t @-> returning Runtime.Objc._Class)
+
 (* Create an owned NSString via alloc + initWithUTF8String: so the OCaml gc_autorelease finaliser
    owns the single +1 retain count even for heap-backed strings on worker threads. *)
 let make_owned_nsstring s =
@@ -562,6 +582,128 @@ let test_bounded_cache_capacity () =
        "overflow signature appeared cached (%.2f words/call vs baseline %.2f); capacity bound not enforced"
        w_overflow w_ref)
 
+let test_prebound_runtime_helpers () =
+  let superclass = Runtime.Objc.get_class "NSObject" in
+  let cls_name = "OcamlMetalTestPrebindIvar" in
+  let cls = Runtime.Objc.allocate_class ~superclass cls_name in
+  check (not (is_null cls)) "Objc.allocate_class returned null for fresh class";
+  let id_size = Unsigned.Size_t.of_int (sizeof Runtime.Objc.id) in
+  let id_enc = Runtime.Objc_type.encode_value Runtime.Objc_type.id in
+  let ivar_name = "test_obj_ivar" in
+  check
+    (Runtime.Class.add_ivar ~self:cls ~name:ivar_name ~size:id_size ~enc:id_enc)
+    "Class.add_ivar failed for fresh ivar";
+  check
+    (not (Runtime.Class.add_ivar ~self:cls ~name:ivar_name ~size:id_size ~enc:id_enc))
+    "Class.add_ivar unexpectedly succeeded for duplicate ivar";
+  Runtime.Objc.register_class cls;
+  let extra_cls =
+    Runtime.Objc.allocate_class ~extra_bytes:(Unsigned.Size_t.of_int 16) ~superclass
+      "OcamlMetalTestPrebindExtraBytes"
+  in
+  check (not (is_null extra_cls)) "Objc.allocate_class ~extra_bytes returned null for fresh class";
+  Runtime.Objc.register_class extra_cls;
+  let inst = Runtime.new_object cls_name in
+  let ivar = Runtime.Class.get_instance_variable cls ivar_name in
+  check (not (is_null ivar)) "Class.get_instance_variable returned null for registered ivar";
+  check
+    (is_null (Runtime.Object.get_ivar ~self:inst ~ivar))
+    "freshly allocated instance ivar was not nil";
+  let v1 = Runtime.new_object "NSObject" in
+  let v2 = Runtime.new_object "NSObject" in
+  let v1_voidp = to_voidp v1 in
+  Runtime.Object.set_ivar ~self:inst ~ivar v1;
+  check
+    (ptr_compare (Runtime.Object.get_ivar ~self:inst ~ivar) v1 = 0)
+    "Object.get_ivar did not return v1 after Object.set_ivar";
+  Runtime.Object.set_ivar ~self:inst ~ivar v2;
+  check
+    (ptr_compare (Runtime.Object.get_ivar ~self:inst ~ivar) v2 = 0)
+    "Object.get_ivar did not return v2 after Object.set_ivar";
+  let ret_ivar = Runtime.Object.set_instance_variable ~self:inst ~name:ivar_name ~value:v1_voidp in
+  check (ptr_compare ret_ivar ivar = 0) "Object.set_instance_variable returned wrong Ivar";
+  check
+    (ptr_compare (Runtime.Object.get_ivar ~self:inst ~ivar) v1 = 0)
+    "Object.get_ivar did not return v1 after Object.set_instance_variable";
+  let w_ref_get_ivar =
+    words_per_call ~iters:2000 (fun () ->
+        let got = ref_get_ivar inst ivar in
+        check (ptr_compare got v1 = 0) "ref object_getIvar mismatch")
+  in
+  let w_get_ivar =
+    words_per_call ~iters:2000 (fun () ->
+        let got = Runtime.Object.get_ivar ~self:inst ~ivar in
+        check (ptr_compare got v1 = 0) "Object.get_ivar loop mismatch")
+  in
+  let w_ref_set_ivar = words_per_call ~iters:2000 (fun () -> ref_set_ivar inst ivar v1) in
+  let w_set_ivar =
+    words_per_call ~iters:2000 (fun () -> Runtime.Object.set_ivar ~self:inst ~ivar v1)
+  in
+  let w_ref_siv =
+    words_per_call ~iters:2000 (fun () ->
+        let r = ref_set_instance_variable inst ivar_name v1_voidp in
+        check (ptr_compare r ivar = 0) "ref object_setInstanceVariable mismatch")
+  in
+  let w_siv =
+    words_per_call ~iters:2000 (fun () ->
+        let r = Runtime.Object.set_instance_variable ~self:inst ~name:ivar_name ~value:v1_voidp in
+        check (ptr_compare r ivar = 0) "Object.set_instance_variable loop mismatch")
+  in
+  let align = Unsigned.UInt8.of_int 3 in
+  let w_ref_add_ivar =
+    words_per_call ~iters:2000 (fun () ->
+        check
+          (not (ref_add_ivar cls "late_ivar" id_size align id_enc))
+          "ref class_addIvar succeeded on registered class")
+  in
+  let w_add_ivar =
+    words_per_call ~iters:2000 (fun () ->
+        check
+          (not (Runtime.Class.add_ivar ~self:cls ~name:"late_ivar" ~size:id_size ~enc:id_enc))
+          "Class.add_ivar succeeded on registered class")
+  in
+  let zero_bytes = Unsigned.Size_t.of_int 0 in
+  let w_ref_alloc_cls =
+    words_per_call ~iters:2000 (fun () ->
+        check
+          (is_null (ref_allocate_class superclass "NSObject" zero_bytes))
+          "ref objc_allocateClassPair succeeded for existing class NSObject")
+  in
+  let w_alloc_cls =
+    words_per_call ~iters:2000 (fun () ->
+        check
+          (is_null (Runtime.Objc.allocate_class ~superclass "NSObject"))
+          "Objc.allocate_class succeeded for existing class NSObject")
+  in
+  Runtime.Object.set_ivar ~self:inst ~ivar (from_voidp Runtime.Objc.objc_object null);
+  ignore (Sys.opaque_identity (inst, v1, v2));
+  Printf.eprintf "Object.get_ivar words/call: %.2f (pre-bound baseline: %.2f)\n%!" w_get_ivar
+    w_ref_get_ivar;
+  Printf.eprintf "Object.set_ivar words/call: %.2f (pre-bound baseline: %.2f)\n%!" w_set_ivar
+    w_ref_set_ivar;
+  Printf.eprintf "Object.set_instance_variable words/call: %.2f (pre-bound baseline: %.2f)\n%!" w_siv
+    w_ref_siv;
+  Printf.eprintf "Class.add_ivar words/call: %.2f (pre-bound baseline: %.2f)\n%!" w_add_ivar
+    w_ref_add_ivar;
+  Printf.eprintf "Objc.allocate_class words/call: %.2f (pre-bound baseline: %.2f)\n%!" w_alloc_cls
+    w_ref_alloc_cls;
+  check (w_get_ivar <= w_ref_get_ivar +. max_overhead_words)
+    (Printf.sprintf "Object.get_ivar allocated %.2f words/call (baseline %.2f + %.2f)" w_get_ivar
+       w_ref_get_ivar max_overhead_words);
+  check (w_set_ivar <= w_ref_set_ivar +. max_overhead_words)
+    (Printf.sprintf "Object.set_ivar allocated %.2f words/call (baseline %.2f + %.2f)" w_set_ivar
+       w_ref_set_ivar max_overhead_words);
+  check (w_siv <= w_ref_siv +. max_overhead_words)
+    (Printf.sprintf
+       "Object.set_instance_variable allocated %.2f words/call (baseline %.2f + %.2f)" w_siv
+       w_ref_siv max_overhead_words);
+  check (w_add_ivar <= w_ref_add_ivar +. max_overhead_words)
+    (Printf.sprintf "Class.add_ivar allocated %.2f words/call (baseline %.2f + %.2f)" w_add_ivar
+       w_ref_add_ivar max_overhead_words);
+  check (w_alloc_cls <= w_ref_alloc_cls +. max_overhead_words)
+    (Printf.sprintf "Objc.allocate_class allocated %.2f words/call (baseline %.2f + %.2f)" w_alloc_cls
+       w_ref_alloc_cls max_overhead_words)
+
 let () =
   test_selector_memoization ();
   test_retain_release_alloc ();
@@ -573,4 +715,5 @@ let () =
   test_distinct_views_and_reclamation ();
   test_concurrent_threads ();
   test_bounded_cache_capacity ();
+  test_prebound_runtime_helpers ();
   assert_no_failures ()

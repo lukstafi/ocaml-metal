@@ -17,12 +17,15 @@ module Object = struct
   include C.Functions.Object
 
   (** Reads the value of an Id instance variable in an object. *)
-  let get_ivar ~self ~ivar = foreign "object_getIvar" (id @-> _Ivar @-> returning id) self ivar
+  let get_ivar =
+    let raw = foreign "object_getIvar" (id @-> _Ivar @-> returning id) in
+    fun ~self ~ivar -> raw self ivar
 
   (** Sets the value of an instance variable in an object. object_setIvar is faster than
       object_setInstanceVariable if the Ivar for the instance variable is already known. *)
-  let set_ivar ~self ~ivar value =
-    foreign "object_setIvar" (id @-> _Ivar @-> id @-> returning void) self ivar value
+  let set_ivar =
+    let raw = foreign "object_setIvar" (id @-> _Ivar @-> id @-> returning void) in
+    fun ~self ~ivar value -> raw self ivar value
 
   (** Obtains the value of an instance variable of a class instance. *)
   let get_instance_variable ~self ~name ~value_ptr ~typ =
@@ -31,10 +34,11 @@ module Object = struct
       self name value_ptr
 
   (** Changes the value of an instance variable of a class instance. *)
-  let set_instance_variable ~self ~name ~value =
-    foreign "object_setInstanceVariable"
-      (id @-> string @-> ptr void @-> returning _Ivar)
-      self name value
+  let set_instance_variable =
+    let raw =
+      foreign "object_setInstanceVariable" (id @-> string @-> ptr void @-> returning _Ivar)
+    in
+    fun ~self ~name ~value -> raw self name value
 
   (** Returns pointer to an ivar in object [self] *)
   let ivar_ptr ~self ~ivar_name =
@@ -658,10 +662,11 @@ module Class = struct
     foreign "class_addMethod" ty self cmd imp enc
 
   (** Adds a new instance variable to a class. *)
-  let add_ivar ~self ~name ~size ~enc =
-    foreign "class_addIvar"
-      (_Class @-> string @-> size_t @-> uint8_t @-> _Enc @-> returning bool)
-      self name size (alignment_of_size size) enc
+  let add_ivar =
+    let raw =
+      foreign "class_addIvar" (_Class @-> string @-> size_t @-> uint8_t @-> _Enc @-> returning bool)
+    in
+    fun ~self ~name ~size ~enc -> raw self name size (alignment_of_size size) enc
 
   (** Defines a new class and registers it with the Objective-C runtime. *)
   let define ?(superclass = C.Functions.Objc.get_class "NSObject") ?(protocols = []) ?(ivars = [])
