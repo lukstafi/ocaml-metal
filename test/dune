@@ -40,7 +40,7 @@
 (executable
  (name coverage_tests)
  (modules coverage_tests)
- (libraries metal ctypes.foreign))
+ (libraries metal ctypes.foreign threads unix))
 
 (rule
  (alias runtest)

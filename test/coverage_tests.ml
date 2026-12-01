@@ -104,24 +104,28 @@ let test_command_buffer_handlers () =
   let queue = CommandQueue.on_device device in
   let cmd_buffer = CommandBuffer.on_queue queue in
 
-  (* Test scheduled handler *)
-  let scheduled_called = ref false in
-  CommandBuffer.add_scheduled_handler cmd_buffer (fun _ ->
-      scheduled_called := true;
-      Printf.printf "Scheduled handler called\n");
+  (* The handlers run on Metal dispatch threads: they only set atomic flags, and all printing
+     happens on the main thread. *)
+  let scheduled_called = Atomic.make false in
+  CommandBuffer.add_scheduled_handler cmd_buffer (fun _ -> Atomic.set scheduled_called true);
+  let completed_called = Atomic.make false in
+  CommandBuffer.add_completed_handler cmd_buffer (fun _ -> Atomic.set completed_called true);
 
-  (* Test completed handler *)
-  let completed_called = ref false in
-  CommandBuffer.add_completed_handler cmd_buffer (fun _ ->
-      completed_called := true;
-      Printf.printf "Completed handler called\n");
-
-  (* Commit and wait *)
   CommandBuffer.commit cmd_buffer;
   CommandBuffer.wait_until_completed cmd_buffer;
+  (* [waitUntilCompleted] can return before the completion handlers have finished running. *)
+  let deadline = Unix.gettimeofday () +. 10.0 in
+  while
+    (not (Atomic.get scheduled_called && Atomic.get completed_called))
+    && Unix.gettimeofday () < deadline
+  do
+    Thread.delay 0.001
+  done;
+  (* Keep the command buffer (and with it the handler blocks) alive until both handlers ran. *)
+  ignore (Sys.opaque_identity cmd_buffer);
 
-  Printf.printf "Scheduled handler was called: %b\n" !scheduled_called;
-  Printf.printf "Completed handler was called: %b\n" !completed_called
+  Printf.printf "Scheduled handler was called: %b\n" (Atomic.get scheduled_called);
+  Printf.printf "Completed handler was called: %b\n" (Atomic.get completed_called)
 
 (* Helper to test debug functions *)
 let test_debug_functions () =
