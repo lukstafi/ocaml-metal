@@ -91,7 +91,10 @@ let test_explicit_pool queue =
   let c = Runtime.with_autorelease_pool (fun () -> create queue) in
   use ~where:"explicit pool" c
 
-(* A systhread's implicit autorelease pool drains when the thread exits. *)
+(* Objects created on a worker thread and used from the main thread. Each worker drains its own
+   pool before publishing its result: [Thread.join] returns before the native thread exits, so
+   relying on the implicit pool that drains at thread exit would let the main thread use the
+   objects while that pool still holds them, and the over-release would go unseen. *)
 let test_worker_threads queue =
   let n = 4 in
   let results = Array.make n None in
@@ -100,7 +103,9 @@ let test_worker_threads queue =
     Array.init n (fun i ->
         Thread.create
           (fun () ->
-            try results.(i) <- Some (create queue)
+            try
+              let c = Runtime.with_autorelease_pool (fun () -> create queue) in
+              results.(i) <- Some c
             with exn -> ignore (Atomic.compare_and_set errors None (Some exn)))
           ())
   in

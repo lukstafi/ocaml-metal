@@ -476,14 +476,26 @@ let new_string =
   let cmd = selector "initWithUTF8String:" in
   fun str -> send (alloc nsstring_class) cmd str |> gc_autorelease
 
-(** Pushes a new autorelease pool, returning a token for {!autorelease_pool_pop}. *)
+(** Pushes a new autorelease pool, returning a token for {!autorelease_pool_pop}.
+
+    Autorelease pools form a stack on the native thread, not on the OCaml fiber or systhread
+    abstraction above it: pop each token on the thread that pushed it, in LIFO order. *)
 let autorelease_pool_push = foreign "objc_autoreleasePoolPush" (void @-> returning (ptr void))
 
-(** Pops (drains) the autorelease pool identified by the token from {!autorelease_pool_push}. *)
-let autorelease_pool_pop = foreign "objc_autoreleasePoolPop" (ptr void @-> returning void)
+(** Pops (drains) the autorelease pool identified by the token from {!autorelease_pool_push}.
+
+    Draining can drop the last reference to an object whose deallocation calls back into OCaml
+    (e.g. a no-copy [MTLBuffer]'s deallocator block), so the OCaml runtime lock is released for the
+    duration of the call. *)
+let autorelease_pool_pop =
+  foreign ~release_runtime_lock:true "objc_autoreleasePoolPop" (ptr void @-> returning void)
 
 (** [with_autorelease_pool f] runs [f ()] inside a fresh autorelease pool that is drained when [f]
-    returns or raises. *)
+    returns or raises.
+
+    [f] must not suspend to a scheduler that interleaves other fibers on the same native thread
+    (e.g. an effects-based scheduler): another fiber's pool pushed meanwhile would be drained when
+    this one is popped. *)
 let with_autorelease_pool f =
   let pool = autorelease_pool_push () in
   Fun.protect ~finally:(fun () -> autorelease_pool_pop pool) f
