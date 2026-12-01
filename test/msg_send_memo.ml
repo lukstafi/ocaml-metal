@@ -30,6 +30,12 @@ let max_overhead_words = 40.0
 let min_rebuild_overhead_words = 150.0
 let max_words_per_selector = 4.0
 
+let check_alloc name measured baseline =
+  Printf.eprintf "%s words/call: %.2f (pre-bound baseline: %.2f)\n%!" name measured baseline;
+  check (measured <= baseline +. max_overhead_words)
+    (Printf.sprintf "%s allocated %.2f words/call (baseline %.2f + %.2f)" name measured baseline
+       max_overhead_words)
+
 let ref_send_void =
   Foreign.foreign "objc_msgSend" (Runtime.Objc.id @-> Runtime.Objc._SEL @-> returning void)
 
@@ -73,6 +79,11 @@ let ref_allocate_class =
     (Runtime.Objc._Class @-> string @-> size_t @-> returning Runtime.Objc._Class)
 
 let ref_malloc_size = Foreign.foreign "malloc_size" (ptr void @-> returning size_t)
+
+let ref_create_system_default =
+  Foreign.foreign "MTLCreateSystemDefaultDevice" (void @-> returning Runtime.Objc.id)
+
+let ref_copy_all_devices = Foreign.foreign "MTLCopyAllDevices" (void @-> returning Runtime.Objc.id)
 
 (* Create an owned NSString via alloc + initWithUTF8String: so the OCaml gc_autorelease finaliser
    owns the single +1 retain count even for heap-backed strings on worker threads. *)
@@ -700,17 +711,90 @@ let test_prebound_runtime_helpers () =
   in
   Runtime.Object.set_ivar ~self:inst ~ivar (from_voidp Runtime.Objc.objc_object null);
   ignore (Sys.opaque_identity (inst, v1, v2));
-  let check_alloc name measured baseline =
-    Printf.eprintf "%s words/call: %.2f (pre-bound baseline: %.2f)\n%!" name measured baseline;
-    check (measured <= baseline +. max_overhead_words)
-      (Printf.sprintf "%s allocated %.2f words/call (baseline %.2f + %.2f)" name measured baseline
-         max_overhead_words)
-  in
   check_alloc "Object.get_ivar" w_get_ivar w_ref_get_ivar;
   check_alloc "Object.set_ivar" w_set_ivar w_ref_set_ivar;
   check_alloc "Object.set_instance_variable" w_siv w_ref_siv;
   check_alloc "Class.add_ivar" w_add_ivar w_ref_add_ivar;
   check_alloc "Objc.allocate_class" w_alloc_cls w_ref_alloc_cls
+
+let words_per_call_with_finalisers ~iters f =
+  drain_gc ();
+  let b0 = Gc.allocated_bytes () in
+  for _ = 1 to iters do
+    f ()
+  done;
+  drain_gc ();
+  let b1 = Gc.allocated_bytes () in
+  (b1 -. b0) /. bytes_per_word /. float_of_int iters
+
+let test_prebound_metal_device_helpers () =
+  let dev1 = Metal.Device.create_system_default () in
+  let dev2 = Metal.Device.create_system_default () in
+  let attrs1 = Metal.Device.get_attributes dev1 in
+  let attrs2 = Metal.Device.get_attributes dev2 in
+  check (String.length attrs1.name > 0)
+    "Metal.Device.create_system_default returned device with empty name";
+  check
+    (Unsigned.ULLong.compare attrs1.registry_id attrs2.registry_id = 0
+    && String.equal attrs1.name attrs2.name)
+    "Metal.Device.create_system_default returned inconsistent device attributes across calls";
+  let devices1 = Metal.Device.copy_all_devices () in
+  let devices2 = Metal.Device.copy_all_devices () in
+  check (Array.length devices1 > 0) "Metal.Device.copy_all_devices returned empty array";
+  check
+    (Array.length devices1 = Array.length devices2)
+    (Printf.sprintf "Metal.Device.copy_all_devices length changed across calls (%d vs %d)"
+       (Array.length devices1) (Array.length devices2));
+  let has_default =
+    Array.exists
+      (fun d ->
+        let a = Metal.Device.get_attributes d in
+        Unsigned.ULLong.compare a.registry_id attrs1.registry_id = 0
+        && String.equal a.name attrs1.name)
+      devices1
+  in
+  check has_default "Metal.Device.copy_all_devices did not include the system default device";
+  let expected_count = Array.length devices1 in
+  let sel_release = Runtime.selector "release" in
+  let sel_count = Runtime.selector "count" in
+  let sel_object_at_index = Runtime.selector "objectAtIndex:" in
+  let iters = 500 in
+  let w_ref_default =
+    words_per_call ~iters (fun () ->
+        let d = ref_create_system_default () in
+        if Runtime.is_nil d then failwith "ref MTLCreateSystemDefaultDevice returned nil";
+        ref_send_void d sel_release)
+  in
+  let w_default =
+    words_per_call_with_finalisers ~iters (fun () ->
+        let d = Metal.Device.create_system_default () in
+        ignore (Sys.opaque_identity d))
+  in
+  let w_ref_all =
+    words_per_call ~iters (fun () ->
+        let arr = ref_copy_all_devices () in
+        if Runtime.is_nil arr then failwith "ref MTLCopyAllDevices returned nil";
+        let n =
+          Unsigned.Size_t.to_int
+            (Runtime.Objc.msg_send ~self:arr ~cmd:sel_count ~typ:(returning size_t))
+        in
+        check (n = expected_count) "ref MTLCopyAllDevices count mismatch";
+        let xs =
+          Array.init n (fun i ->
+              Runtime.Objc.msg_send ~self:arr ~cmd:sel_object_at_index
+                ~typ:(ulong @-> returning Runtime.Objc.id)
+                (Unsigned.ULong.of_int i))
+        in
+        ignore (Sys.opaque_identity xs);
+        ref_send_void arr sel_release)
+  in
+  let w_all =
+    words_per_call_with_finalisers ~iters (fun () ->
+        let xs = Metal.Device.copy_all_devices () in
+        check (Array.length xs = expected_count) "Metal.Device.copy_all_devices loop count mismatch")
+  in
+  check_alloc "Metal.Device.create_system_default" w_default w_ref_default;
+  check_alloc "Metal.Device.copy_all_devices" w_all w_ref_all
 
 let () =
   test_selector_memoization ();
@@ -722,6 +806,8 @@ let () =
   test_same_selector_different_signatures ();
   test_distinct_views_and_reclamation ();
   test_concurrent_threads ();
+  (* Run before test_bounded_cache_capacity so from_nsarray's msg_send signatures cache cleanly. *)
+  test_prebound_metal_device_helpers ();
   test_bounded_cache_capacity ();
   test_prebound_runtime_helpers ();
   assert_no_failures ()
