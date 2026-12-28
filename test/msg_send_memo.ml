@@ -790,6 +790,7 @@ let test_prebound_metal_device_helpers () =
         devices1
     in
     check has_default "Metal.Device.copy_all_devices did not include the system default device";
+    let sel_retain = Runtime.selector "retain" in
     let expected_count = Array.length devices1 in
     let iters = 500 in
     let w_ref_default =
@@ -814,12 +815,15 @@ let test_prebound_metal_device_helpers () =
           check (n = expected_count) "ref MTLCopyAllDevices count mismatch";
           let xs =
             Array.init n (fun i ->
-                Runtime.Objc.msg_send ~self:arr ~cmd:sel_object_at_index
-                  ~typ:(ulong @-> returning Runtime.Objc.id)
-                  (Unsigned.ULong.of_int i))
+                let device =
+                  Runtime.Objc.msg_send ~self:arr ~cmd:sel_object_at_index
+                    ~typ:(ulong @-> returning Runtime.Objc.id)
+                    (Unsigned.ULong.of_int i)
+                in
+                ref_send_vo device sel_retain)
           in
-          ignore (Sys.opaque_identity xs);
-          ref_send_void arr sel_release)
+          ref_send_void arr sel_release;
+          Array.iter (fun device -> ref_send_void device sel_release) xs)
     in
     let w_all =
       words_per_call ~drain_finalisers:true ~iters (fun () ->

@@ -73,7 +73,8 @@ module Device : sig
        MTLCreateSystemDefaultDevice}. *)
 
   val copy_all_devices : unit -> t array
-  (** Returns an array of all the Metal device instances in the system. See
+  (** Returns all Metal devices in the system. Each OCaml device value owns a reference to
+      its device independently of the array. See
       {{:https://developer.apple.com/documentation/metal/mtlcopyalldevices()/} MTLCopyAllDevices}.
   *)
 

@@ -72,6 +72,43 @@ let drain_gc () =
   Gc.full_major ();
   Gc.full_major ()
 
+(* The built-in device survives even a missing retain. Observe it through a separate owned
+   reference, before creating any queues that might also retain it. *)
+let test_copy_all_devices () =
+  let default =
+    Foreign.foreign "MTLCreateSystemDefaultDevice" Ctypes.(void @-> returning Runtime.Objc.id) ()
+  in
+  if Runtime.is_nil default then failwith "no default Metal device";
+  Fun.protect
+    ~finally:(fun () -> Runtime.release default)
+    (fun () ->
+      let copy () = Runtime.with_autorelease_pool Device.copy_all_devices in
+      (* Warm up device enumeration before taking the baseline. *)
+      ignore (copy ());
+      drain_gc ();
+      let baseline = retain_count default in
+      let expect where delta =
+        let actual = retain_count default - baseline in
+        if actual <> delta then
+          failwith
+            (Printf.sprintf "copy_all_devices: %s: retain count change %+d, expected %+d" where
+               actual delta)
+      in
+      let probe = Runtime.retain default in
+      expect "manual retain" 1;
+      Runtime.release probe;
+      expect "manual release" 0;
+      let check_held () =
+        let devices = copy () in
+        (* Only the OCaml elements should still own references after the NSArray is collected. *)
+        drain_gc ();
+        expect "result held" 1;
+        ignore (Sys.opaque_identity devices)
+      in
+      check_held ();
+      drain_gc ();
+      expect "result collected" 0)
+
 (* [Runtime.new_string] must not leave a pending autorelease behind: draining a pool that encloses
    its creation must not lower its retain count. *)
 let test_new_string_retain_count () =
@@ -114,6 +151,7 @@ let test_worker_threads queue =
   Array.iter (function Some c -> use ~where:"worker thread" c | None -> ()) results
 
 let () =
+  test_copy_all_devices ();
   let device = Device.create_system_default () in
   let queue = CommandQueue.on_device device in
   test_new_string_retain_count ();

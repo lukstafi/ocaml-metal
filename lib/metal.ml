@@ -61,19 +61,6 @@ let ocaml_string_from_nsstring_exact nsstring_id =
         ignore (Sys.opaque_identity data);
         s
 
-let from_nsarray nsarray_id =
-  if Runtime.is_nil nsarray_id then [||]
-  else
-    let count = msg_send ~self:nsarray_id ~select:"count" ~typ:(returning size_t) in
-    let count_int = Unsigned.Size_t.to_int count in
-    Array.init count_int (fun i ->
-        let obj_id =
-          msg_send ~self:nsarray_id ~select:"objectAtIndex:"
-            ~typ:(ulong @-> returning id)
-            (Unsigned.ULong.of_int i)
-        in
-        obj_id (* Or further processing if needed *))
-
 let to_nsarray ?count buffer =
   let nsarray_class = Runtime.Objc.get_class "NSArray" in
   let count = match count with Some c -> c | None -> List.length buffer in
@@ -283,6 +270,21 @@ let release_suspended =
 let gc_release_suspended obj =
   Gc.finalise release_suspended obj;
   obj
+
+let from_nsarray nsarray_id =
+  if Runtime.is_nil nsarray_id then [||]
+  else
+    let count = msg_send ~self:nsarray_id ~select:"count" ~typ:(returning size_t) in
+    let elements =
+      Array.init (Unsigned.Size_t.to_int count) (fun i ->
+          msg_send ~self:nsarray_id ~select:"objectAtIndex:"
+            ~typ:(ulong @-> returning id)
+            (Unsigned.ULong.of_int i)
+          |> Runtime.retain |> gc_release_suspended)
+    in
+    (* The final objectAtIndex: result is still borrowed while ctypes allocates its wrapper. *)
+    ignore (Sys.opaque_identity nsarray_id);
+    elements
 
 let gc ~select obj =
   if Runtime.is_nil obj then failwith @@ "Failed to create object via " ^ select;
@@ -1207,9 +1209,14 @@ module Library = struct
   (* Skipping newIntersectionFunctionWithDescriptor variants for brevity *)
 
   let get_function_names (self : t) : string array =
-    let ns_array = msg_send ~self:self.id ~select:"functionNames" ~typ:(returning id) in
-    let id_array = from_nsarray ns_array in
-    Array.map ocaml_string_from_nsstring id_array
+    let id_array =
+      Runtime.with_autorelease_pool (fun () ->
+          msg_send ~self:self.id ~select:"functionNames" ~typ:(returning id) |> from_nsarray)
+    in
+    let names = Array.map ocaml_string_from_nsstring id_array in
+    (* UTF8String borrows storage from each NSString until ctypes has copied it. *)
+    ignore (Sys.opaque_identity id_array);
+    names
 
   let get_library_type (self : t) : CompileOptions.LibraryType.t =
     let lt_val = msg_send ~self:self.id ~select:"type" ~typ:(returning ulong) in
