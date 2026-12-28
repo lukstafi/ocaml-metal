@@ -1,3 +1,9 @@
+## [Unreleased]
+
+### Fixed
+
+- Each device returned by `Device.copy_all_devices` now owns a reference that survives collection of the temporary `NSArray`. `Library.get_function_names` uses the same ownership rule while copying the names (#26).
+
 ## [0.1.2] -- 2026-12-01
 
 ### Added
